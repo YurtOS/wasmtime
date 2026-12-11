@@ -54,6 +54,16 @@ pub(super) fn run(f: &mut Function) {
     let Some(ctx) = f.special_param(ir::ArgumentPurpose::VMContext) else {
         return;
     };
+    // Experimental profitability cutoff from the Wasmtime 51 measurements.
+    const MIN_INSTRUCTIONS: usize = 512;
+    if f.layout
+        .blocks()
+        .flat_map(|block| f.layout.block_insts(block))
+        .nth(MIN_INSTRUCTIONS - 1)
+        .is_none()
+    {
+        return;
+    }
     let cfg = ControlFlowGraph::with_function(f);
     let blocks = f.layout.blocks().collect::<Vec<_>>();
     for block in blocks {
