@@ -4,6 +4,8 @@
 //! function to Cranelift IR guided by a `FuncEnvironment` which provides information about the
 //! WebAssembly module and the runtime environment.
 
+#[path = "join_loads.rs"]
+mod join_loads;
 use crate::alias_region::AliasRegions;
 use crate::func_environ::FuncEnvironment;
 use crate::translate::TargetEnvironment;
@@ -118,6 +120,7 @@ impl FuncTranslator {
         parse_function_body(validator, reader, &mut builder, environ)?;
 
         builder.finalize(environ.target_config());
+        join_loads::run(func);
         crate::alias_region::debug_assert_all_mem_insts_have_alias_regions(func);
         log::trace!("translated Wasm to CLIF:\n{}", func.display());
         Ok(())
