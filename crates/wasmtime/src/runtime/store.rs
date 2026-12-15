@@ -1449,6 +1449,23 @@ impl<'a, T> StoreContextMut<'a, T> {
         self.0.epoch_deadline_trap();
     }
 
+    /// Configures epoch-deadline expiration to invoke a custom callback
+    /// function.
+    ///
+    /// For more information see [`Store::epoch_deadline_callback`]. Called
+    /// while an epoch deadline callback runs (through
+    /// [`StoreHookState::epoch_context_mut`], or by a host function a nested
+    /// call reaches), the new callback handles the deadlines reached until
+    /// that outer callback returns; the store then puts the outer callback
+    /// back, replacing the new one.
+    #[cfg(target_has_atomic = "64")]
+    pub fn epoch_deadline_callback(
+        &mut self,
+        callback: impl FnMut(StoreHookState<T>) -> Result<UpdateDeadline> + Send + Sync + 'static,
+    ) {
+        self.0.epoch_deadline_callback(Box::new(callback));
+    }
+
     /// Tests whether there is a pending exception.
     ///
     /// See [`Store::has_pending_exception`] for more details.
@@ -2631,7 +2648,31 @@ unsafe impl<T> VMStore for StoreInner<T> {
         let EpochDeadlineBehavior::Callback(callback) = behavior else {
             unreachable!()
         };
-        callback(StoreHookState::new((&mut **store).as_context_mut()))
+        // The callback can make `Rooted` references through
+        // `StoreHookState::epoch_context_mut`; unroot them when it returns,
+        // as a host function's are. A panic skips this, as it does for a host
+        // function (see `epoch_context_mut`).
+        let gc_lifo_scope = store.enter_gc_lifo_scope();
+        let update = callback(StoreHookState::for_epoch_deadline(
+            (&mut **store).as_context_mut(),
+        ));
+        store.exit_gc_lifo_scope(gc_lifo_scope);
+
+        // With `StoreHookState::epoch_context_mut` the callback can run wasm
+        // or throw. An exception that escapes it is not thrown into the
+        // interrupted code, whose epoch check cannot throw: it becomes an
+        // error, which traps there.
+        match update {
+            Err(error) if error.is::<crate::ThrownException>() => {
+                #[cfg(feature = "gc")]
+                store.discard_pending_exception();
+                drop(error);
+                Err(format_err!(
+                    "an epoch deadline callback let a wasm exception escape"
+                ))
+            }
+            update => update,
+        }
     }
 
     #[cfg(feature = "debug")]
