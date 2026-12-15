@@ -83,3 +83,7 @@
                          (iconst ty (imm64_power_of_two n))
                          (iconst ty (imm64_power_of_two m)))))
   (ushr ty y (select ty x (iconst ty (imm64 n)) (iconst ty (imm64 m)))))
+
+;; A value with a bit set is non-zero, whatever the other operand is.
+(rule (simplify_skeleton (brif (bor _ _ (iconst_u _ (u64_when_non_zero))) then_dest _))
+      (jump then_dest))
