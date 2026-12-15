@@ -238,13 +238,33 @@ impl<'a, T: AsContextMut> From<&'a mut T> for StoreContextMut<'a, T::Data> {
 /// This type expresses this static guarantee by ensuring that store data
 /// can be read, embedder-specific data can be mutated, but nothing within the
 /// store otherwise can be mutated.
+///
+/// Yurt's patch series relaxes this for epoch deadline callbacks:
+/// [`StoreHookState::epoch_context_mut`] gives one a mutable context of the
+/// store, so that it can call back into WebAssembly, which leaves the
+/// interrupted code between two instructions as before. The check is made
+/// when the method is called, not by the type: in a call hook, or when the
+/// engine consumes fuel, the method returns `None` and the guarantee above
+/// holds as upstream.
 pub struct StoreHookState<'a, T: 'static> {
     inner: StoreContextMut<'a, T>,
+    /// Built for an epoch deadline callback (not a call hook).
+    epoch: bool,
 }
 
 impl<'a, T> StoreHookState<'a, T> {
+    #[cfg(feature = "call-hook")]
     pub(crate) fn new(inner: StoreContextMut<'a, T>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            epoch: false,
+        }
+    }
+
+    /// The state handed to an epoch deadline callback.
+    #[cfg(target_has_atomic = "64")]
+    pub(crate) fn for_epoch_deadline(inner: StoreContextMut<'a, T>) -> Self {
+        Self { inner, epoch: true }
     }
 
     /// Returns a shared reference to the underlying store data.
@@ -255,6 +275,70 @@ impl<'a, T> StoreHookState<'a, T> {
     /// Returns a mutable reference to the underlying store data.
     pub fn data_mut(&mut self) -> &mut T {
         self.inner.data_mut()
+    }
+
+    /// A mutable context of the store, inside an epoch deadline callback only
+    /// (a Yurt patch; upstream Wasmtime has no such method).
+    ///
+    /// With it the callback can call back into core WebAssembly, and, while
+    /// it does, install a nested callback with
+    /// [`StoreContextMut::epoch_deadline_callback`] that handles the epoch
+    /// deadlines the nested call reaches. The store puts the original
+    /// callback back when the outer one returns, `Ok` or `Err`.
+    ///
+    /// While the outer callback runs, the store has no callback of its own,
+    /// and its deadline is the one that just expired. A nested call reaches
+    /// an epoch check with the deadline expired at once unless the callback
+    /// first sets a new one ([`StoreContextMut::set_epoch_deadline`]); at an
+    /// expired deadline the nested callback runs if one is installed, and
+    /// without one the nested call traps with
+    /// [`Trap::Interrupt`](crate::Trap::Interrupt).
+    ///
+    /// The interrupted code is between two instructions and sees whatever the
+    /// nested call changed (memories, tables, globals) when it resumes, as
+    /// after a call. A wasm exception that escapes the callback (from a
+    /// nested call, or thrown by the callback) is not thrown into the
+    /// interrupted code: the callback's result becomes an error, which traps
+    /// there. An exception the callback catches, or turns into another
+    /// error, stays pending in the store, as it would after a host function
+    /// did the same; `take_pending_exception` on the context removes it.
+    /// `Rooted` references the callback makes are unrooted when it returns,
+    /// as a host function's are; use `OwnedRooted` to keep one. Calling a
+    /// component export from the callback is untested.
+    ///
+    /// If the callback panics, the panic reaches the embedder's call into
+    /// WebAssembly as a host function's does, and, as for a host function,
+    /// nothing is cleaned up on the way: the original callback is not put
+    /// back, so the store keeps whatever callback was installed when the
+    /// panic happened (none, unless the callback installed a nested one,
+    /// which then handles the next deadline), and the `Rooted` references the
+    /// callback made stay rooted until an enclosing scope (such as a
+    /// `RootScope`) exits or the store is dropped.
+    ///
+    /// Epoch interruption needs 64-bit atomics. On targets without them,
+    /// [`StoreContextMut::epoch_deadline_callback`] and
+    /// [`StoreContextMut::set_epoch_deadline`] do not exist and no epoch
+    /// deadline callback ever runs, so this method always returns `None`.
+    ///
+    /// Returns `None`:
+    ///
+    /// * in a call hook, which stays read-only: Wasmtime runs call hooks in
+    ///   the middle of its own operations (a table grow computes its new size,
+    ///   calls the hook, then resizes);
+    /// * when the engine consumes fuel: the interrupted function keeps its
+    ///   fuel in a local across the epoch check, so fuel the nested call
+    ///   consumes would be lost.
+    ///
+    /// The callback is synchronous, so a nested call must use a synchronous
+    /// entry point. Those refuse to run while the store executes on a fiber
+    /// (an async entry such as `call_async`) or requires async execution,
+    /// and the nested call then fails; this method still returns `Some`
+    /// there.
+    pub fn epoch_context_mut(&mut self) -> Option<StoreContextMut<'_, T>> {
+        if !self.epoch || self.inner.engine().tunables().consume_fuel {
+            return None;
+        }
+        Some(self.inner.as_context_mut())
     }
 }
 
