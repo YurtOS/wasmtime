@@ -548,6 +548,17 @@ impl StoreOpaque {
         Some(Rooted::new(&mut nogc, vmexnref))
     }
 
+    /// Drops the store's pending exception, if any (Yurt: an exception that
+    /// escapes an epoch deadline callback is not thrown into the interrupted
+    /// code).
+    #[cfg(target_has_atomic = "64")]
+    pub(crate) fn discard_pending_exception(&mut self) {
+        // The pending slot holds its own counted reference; give it back.
+        if let Some(exnref) = self.gc_data.pending_exception.take() {
+            self.unwrap_gc_store_mut().drop_gc_ref(exnref);
+        }
+    }
+
     /// Returns the (instance,tag) pair that the pending exception in this
     /// store, if any, references.
     pub(crate) fn pending_exception_tag_and_instance(

@@ -1387,6 +1387,23 @@ impl<'a, T> StoreContextMut<'a, T> {
         self.0.epoch_deadline_trap();
     }
 
+    /// Configures epoch-deadline expiration to invoke a custom callback
+    /// function.
+    ///
+    /// For more information see [`Store::epoch_deadline_callback`]. Called
+    /// while an epoch deadline callback runs (through
+    /// [`StoreHookState::epoch_context_mut`], or by a host function a nested
+    /// call reaches), the new callback handles the deadlines reached until
+    /// that outer callback returns; the store then puts the outer callback
+    /// back, replacing the new one.
+    #[cfg(target_has_atomic = "64")]
+    pub fn epoch_deadline_callback(
+        &mut self,
+        callback: impl FnMut(StoreHookState<T>) -> Result<UpdateDeadline> + Send + Sync + 'static,
+    ) {
+        self.0.epoch_deadline_callback(Box::new(callback));
+    }
+
     /// Tests whether there is a pending exception.
     ///
     /// See [`Store::has_pending_exception`] for more details.
@@ -2489,14 +2506,36 @@ unsafe impl<T> VMStore for StoreInner<T> {
         // Temporarily take the configured behavior to avoid mutably borrowing
         // multiple times.
         let mut behavior = self.epoch_deadline_behavior.take();
+        // The callback can make GC roots through
+        // `StoreHookState::epoch_context_mut`; release them when it returns,
+        // as a host function's are.
+        let gc_lifo_scope = self.enter_gc_lifo_scope();
         let update = match &mut behavior {
-            Some(callback) => callback(StoreHookState::new((&mut *self).as_context_mut())),
+            Some(callback) => callback(StoreHookState::for_epoch_deadline(
+                (&mut *self).as_context_mut(),
+            )),
             None => Ok(UpdateDeadline::Interrupt),
         };
+        self.exit_gc_lifo_scope(gc_lifo_scope);
 
         // Put back the original behavior which was replaced by `take`.
         self.epoch_deadline_behavior = behavior;
-        update
+
+        // With `StoreHookState::epoch_context_mut` the callback can run wasm
+        // or throw. An exception that escapes it is not thrown into the
+        // interrupted code, whose epoch check cannot throw: it becomes an
+        // error, which traps there.
+        match update {
+            Err(error) if error.is::<crate::ThrownException>() => {
+                #[cfg(feature = "gc")]
+                self.discard_pending_exception();
+                drop(error);
+                Err(format_err!(
+                    "an epoch deadline callback let a wasm exception escape"
+                ))
+            }
+            update => update,
+        }
     }
 
     #[cfg(feature = "debug")]

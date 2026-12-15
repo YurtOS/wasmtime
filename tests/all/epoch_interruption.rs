@@ -565,3 +565,348 @@ fn epoch_deadline_never_equals_sentinel(config: &mut Config) -> Result<()> {
     run.call(&mut store, ())?;
     Ok(())
 }
+
+/// Store data for the re-entry tests: what each callback saw.
+#[derive(Default)]
+struct Reentry {
+    outer: usize,
+    nested: usize,
+    /// The exported function the outer callback calls.
+    inner: Option<TypedFunc<(), ()>>,
+    /// A module the outer callback instantiates instead, with a start.
+    module: Option<Module>,
+    /// The nested callback fails on its first deadline.
+    nested_fails: bool,
+    /// What `epoch_context_mut` returned in a call hook.
+    hook_context: Option<bool>,
+    /// The outer callback re-enters without installing a nested callback.
+    no_nested: bool,
+}
+
+const REENTRY_WAT: &str = "
+    (module
+        (import \"\" \"bump_epoch\" (func $bump))
+        (func (export \"run\")
+            call $bump      ;; the next epoch check calls the outer callback
+            call $subfunc
+            call $bump      ;; the outer callback again, not the nested one
+            call $subfunc)
+        (func (export \"inner\")
+            call $bump      ;; two deadlines inside the outer callback
+            call $subfunc
+            call $bump
+            call $subfunc)
+        (func $subfunc)
+        (memory 1)
+        (func (export \"grow\")
+            (drop (memory.grow (i32.const 1))))
+        (func (export \"run_grown\") (result i32)
+            call $bump      ;; the outer callback calls `grow`
+            call $subfunc
+            ;; the second page exists only after the nested grow
+            (i32.store (i32.const 65536) (i32.const 7))
+            (i32.load (i32.const 65536))))
+";
+
+/// A `try_table` around an epoch check (needs the exceptions proposal, so
+/// kept out of the module the other tests share).
+const REENTRY_TRY_WAT: &str = "
+    (module
+        (import \"\" \"bump_epoch\" (func $bump))
+        (func (export \"inner\"))
+        (func (export \"run_try\")
+            (block $caught
+                (try_table (catch_all $caught)
+                    call $bump  ;; the outer callback's nested call throws
+                    call $subfunc)))
+        (func $subfunc))
+";
+
+/// The outer callback: on its first deadline, install the nested callback
+/// and re-enter wasm (a call, or an instantiation running a start).
+fn reenter(mut state: StoreHookState<'_, Reentry>) -> Result<UpdateDeadline> {
+    state.data_mut().outer += 1;
+    if state.data().outer == 1 {
+        let mut cx = state.epoch_context_mut().unwrap();
+        let no_nested = cx.data().no_nested;
+        if !no_nested {
+            cx.epoch_deadline_callback(|mut nested| {
+                nested.data_mut().nested += 1;
+                if nested.data().nested_fails {
+                    return Err(format_err!("nested callback failed"));
+                }
+                Ok(UpdateDeadline::Continue(1))
+            });
+        }
+        cx.set_epoch_deadline(1);
+        if let Some(module) = cx.data().module.clone() {
+            let linker = make_env::<Reentry>(cx.engine());
+            linker.instantiate(&mut cx, &module)?;
+        } else {
+            let inner = cx.data().inner.clone().unwrap();
+            inner.call(&mut cx, ())?;
+        }
+    }
+    Ok(UpdateDeadline::Continue(1))
+}
+
+fn reentry_store(config: &mut Config, inner: &str) -> Result<(Store<Reentry>, Instance)> {
+    reentry_store_of(config, REENTRY_WAT, inner)
+}
+
+fn reentry_store_of(
+    config: &mut Config,
+    wat: &str,
+    inner: &str,
+) -> Result<(Store<Reentry>, Instance)> {
+    let engine = build_engine(config)?;
+    let linker = make_env::<Reentry>(&engine);
+    let module = Module::new(&engine, wat)?;
+    let mut store = Store::new(&engine, Reentry::default());
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(reenter);
+    let instance = linker.instantiate(&mut store, &module)?;
+    let inner = instance.get_typed_func::<(), ()>(&mut store, inner)?;
+    store.data_mut().inner = Some(inner);
+    Ok((store, instance))
+}
+
+fn run_of(store: &mut Store<Reentry>, instance: &Instance) -> Result<TypedFunc<(), ()>> {
+    instance.get_typed_func::<(), ()>(store, "run")
+}
+
+/// An epoch callback re-enters wasm through its mutable context; a nested
+/// callback it installs handles both deadlines the nested call reaches, and
+/// the original callback is back once the outer one returns.
+#[wasmtime_test]
+fn epoch_callback_reenters_with_nested_callback(config: &mut Config) -> Result<()> {
+    let (mut store, instance) = reentry_store(config, "inner")?;
+    run_of(&mut store, &instance)?.call(&mut store, ())?;
+    assert_eq!(store.data().outer, 2);
+    assert_eq!(store.data().nested, 2);
+    Ok(())
+}
+
+/// The same when the outer callback instantiates a module whose start
+/// function reaches a deadline.
+#[wasmtime_test]
+fn epoch_callback_instantiates_with_nested_callback(config: &mut Config) -> Result<()> {
+    let (mut store, instance) = reentry_store(config, "inner")?;
+    let started = Module::new(
+        store.engine(),
+        "
+        (module
+            (import \"\" \"bump_epoch\" (func $bump))
+            (func $start call $bump call $subfunc)
+            (func $subfunc)
+            (start $start))
+        ",
+    )?;
+    store.data_mut().module = Some(started);
+    run_of(&mut store, &instance)?.call(&mut store, ())?;
+    assert_eq!(store.data().outer, 2);
+    assert_eq!(store.data().nested, 1);
+    Ok(())
+}
+
+/// A nested callback's error traps the outer callback's call; the store
+/// keeps the original callback for its next entry.
+#[wasmtime_test]
+fn epoch_callback_restored_after_nested_error(config: &mut Config) -> Result<()> {
+    let (mut store, instance) = reentry_store(config, "inner")?;
+    let run = run_of(&mut store, &instance)?;
+    store.data_mut().nested_fails = true;
+    let error = run.call(&mut store, ()).unwrap_err();
+    assert!(
+        format!("{error:?}").contains("nested callback failed"),
+        "{error:?}"
+    );
+    assert_eq!((store.data().outer, store.data().nested), (1, 1));
+    // The outer callback, not the failing nested one, takes the next
+    // deadlines; it no longer re-enters (`outer` is past 1).
+    store.set_epoch_deadline(1);
+    run.call(&mut store, ())?;
+    assert_eq!((store.data().outer, store.data().nested), (3, 1));
+    Ok(())
+}
+
+/// Without a nested callback, the nested call traps at its first deadline:
+/// the store's own callback is out while the outer one runs.
+#[wasmtime_test]
+fn epoch_callback_reentry_without_nested_callback_traps(config: &mut Config) -> Result<()> {
+    let (mut store, instance) = reentry_store(config, "inner")?;
+    store.data_mut().no_nested = true;
+    let error = run_of(&mut store, &instance)?
+        .call(&mut store, ())
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<Trap>(),
+        Some(&Trap::Interrupt),
+        "{error:?}"
+    );
+    Ok(())
+}
+
+/// The interrupted function sees what the nested call changed: a memory
+/// grown by the nested call.
+#[wasmtime_test]
+fn epoch_callback_nested_grow_is_seen(config: &mut Config) -> Result<()> {
+    let (mut store, instance) = reentry_store(config, "grow")?;
+    let run = instance.get_typed_func::<(), i32>(&mut store, "run_grown")?;
+    assert_eq!(run.call(&mut store, ())?, 7);
+    Ok(())
+}
+
+/// An exception that escapes the callback is not thrown into the
+/// interrupted code: a `catch_all` around it does not catch it, and the call
+/// traps.
+#[wasmtime_test(wasm_features(exceptions))]
+fn epoch_callback_exception_does_not_reach_interrupted_code(config: &mut Config) -> Result<()> {
+    let (mut store, instance) = reentry_store_of(config, REENTRY_TRY_WAT, "inner")?;
+    let throwing = Module::new(
+        store.engine(),
+        "
+        (module
+            (tag $t)
+            (func $start (throw $t))
+            (start $start))
+        ",
+    )?;
+    store.data_mut().module = Some(throwing);
+    let run = instance.get_typed_func::<(), ()>(&mut store, "run_try")?;
+    let error = run.call(&mut store, ()).unwrap_err();
+    assert!(
+        format!("{error:?}").contains("let a wasm exception escape"),
+        "{error:?}"
+    );
+    assert!(!store.has_pending_exception());
+    Ok(())
+}
+
+/// A call hook gets no mutable context.
+#[wasmtime_test]
+fn call_hook_has_no_epoch_context(config: &mut Config) -> Result<()> {
+    let (mut store, instance) = reentry_store(config, "inner")?;
+    store.call_hook(|mut state, _| {
+        let has = state.epoch_context_mut().is_some();
+        state.data_mut().hook_context = Some(has);
+        Ok(())
+    });
+    run_of(&mut store, &instance)?.call(&mut store, ())?;
+    assert_eq!(store.data().hook_context, Some(false));
+    Ok(())
+}
+
+/// With fuel on, an epoch callback gets no mutable context either.
+#[wasmtime_test]
+fn epoch_context_refused_with_fuel(config: &mut Config) -> Result<()> {
+    config.consume_fuel(true);
+    let engine = build_engine(config)?;
+    let module = Module::new(&engine, "(module (func (export \"run\") (loop br 0)))")?;
+    let mut store = Store::new(&engine, None::<bool>);
+    store.set_fuel(u64::MAX)?;
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(|mut state| {
+        let has = state.epoch_context_mut().is_some();
+        *state.data_mut() = Some(has);
+        Ok(UpdateDeadline::Interrupt)
+    });
+    let run =
+        Instance::new(&mut store, &module, &[])?.get_typed_func::<(), ()>(&mut store, "run")?;
+    engine.increment_epoch();
+    assert!(run.call(&mut store, ()).is_err());
+    assert_eq!(*store.data(), Some(false));
+    Ok(())
+}
+
+/// A GC root the callback creates is released when the callback returns,
+/// as it is for a host function.
+#[wasmtime_test(wasm_features(reference_types))]
+fn epoch_callback_roots_are_released(config: &mut Config) -> Result<()> {
+    let engine = build_engine(config)?;
+    let module = Module::new(&engine, "(module (func (export \"run\") (loop br 0)))")?;
+    let mut store = Store::new(&engine, None::<Rooted<ExternRef>>);
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(|mut state| {
+        let mut cx = state.epoch_context_mut().unwrap();
+        let made = ExternRef::new(&mut cx, 42u32)?;
+        assert!(made.data(&cx).is_ok());
+        *cx.data_mut() = Some(made);
+        Ok(UpdateDeadline::Interrupt)
+    });
+    let run =
+        Instance::new(&mut store, &module, &[])?.get_typed_func::<(), ()>(&mut store, "run")?;
+    engine.increment_epoch();
+    assert!(run.call(&mut store, ()).is_err());
+    let made = store.data().expect("the callback ran");
+    assert!(
+        made.data(&store).is_err(),
+        "the callback's root outlived it"
+    );
+    Ok(())
+}
+
+/// The exception that escapes the callback is freed, not only taken out of
+/// the pending slot: its payload's host data is dropped by a collection.
+#[wasmtime_test(
+    collectors(DeferredReferenceCounting),
+    wasm_features(exceptions, reference_types)
+)]
+fn epoch_callback_escaping_exception_is_freed(config: &mut Config) -> Result<()> {
+    struct SetOnDrop(Arc<AtomicBool>);
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let engine = build_engine(config)?;
+    let throwing = Module::new(
+        &engine,
+        "
+        (module
+            (import \"\" \"payload\" (global $p (mut externref)))
+            (tag $t (param externref))
+            (func $start (throw $t (global.get $p)))
+            (start $start))
+        ",
+    )?;
+    let module = Module::new(&engine, "(module (func (export \"run\") (loop br 0)))")?;
+    let dropped = Arc::new(AtomicBool::new(false));
+    let mut store = Store::new(&engine, false);
+    let global = {
+        let mut scope = RootScope::new(&mut store);
+        let payload = ExternRef::new(&mut scope, SetOnDrop(dropped.clone()))?;
+        Global::new(
+            &mut scope,
+            GlobalType::new(ValType::EXTERNREF, Mutability::Var),
+            payload.into(),
+        )?
+    };
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(move |mut state| {
+        let mut cx = state.epoch_context_mut().unwrap();
+        *cx.data_mut() = true;
+        cx.set_epoch_deadline(1);
+        let mut linker = Linker::new(cx.engine());
+        linker.define(&mut cx, "", "payload", global)?;
+        linker.instantiate(&mut cx, &throwing)?;
+        Ok(UpdateDeadline::Interrupt)
+    });
+    let run =
+        Instance::new(&mut store, &module, &[])?.get_typed_func::<(), ()>(&mut store, "run")?;
+    engine.increment_epoch();
+    let error = run.call(&mut store, ()).unwrap_err();
+    assert!(*store.data(), "the callback ran");
+    assert!(
+        format!("{error:?}").contains("let a wasm exception escape"),
+        "{error:?}"
+    );
+    global.set(&mut store, Val::ExternRef(None))?;
+    store.gc(None)?;
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "the escaped exception was not freed"
+    );
+    Ok(())
+}
