@@ -102,6 +102,9 @@ pub struct ModuleTranslation<'data> {
     /// Module information.
     pub module: Module,
 
+    /// Calls whose value locations the embedder asked for, if any.
+    pub call_sites: Option<std::sync::Arc<crate::CallSites>>,
+
     /// The input wasm binary.
     ///
     /// This can be useful, for example, when modules are parsed from a
@@ -323,6 +326,7 @@ impl<'data> ModuleTranslation<'data> {
         Self {
             module: Module::new(module_index),
             wasm: &[],
+            call_sites: None,
             wasm_module_offset: 0,
             function_body_inputs: PrimaryMap::default(),
             known_imported_functions: SecondaryMap::default(),

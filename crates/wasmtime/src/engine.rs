@@ -736,6 +736,54 @@ impl Engine {
             .compile_module_serialized()
     }
 
+    /// Like [`Engine::precompile_module`] for a binary module, and also
+    /// reports where the values named in `requests` are held at the calls
+    /// named there. The serialized module is the same as without the
+    /// requests.
+    ///
+    /// Every function in `requests` has an entry in the answers, and every
+    /// call asked about has one unless its function is declined. Return
+    /// addresses are offsets from the start of the function's code, which
+    /// [`Module::functions`](crate::Module::functions) locates.
+    ///
+    /// # Errors
+    ///
+    /// Besides the errors of compilation, fails unless
+    /// [`Config::yurt_call_sites`](crate::Config::yurt_call_sites) is
+    /// enabled.
+    #[cfg(feature = "cranelift")]
+    pub fn precompile_module_with_call_sites(
+        &self,
+        wasm: &[u8],
+        requests: crate::call_sites::CallSiteRequests,
+    ) -> Result<(Vec<u8>, crate::call_sites::CallSiteAnswers)> {
+        use crate::call_sites::{FunctionCallSites, FunctionDeclined};
+
+        crate::ensure!(
+            self.config().yurt_call_sites_enabled(),
+            "`Config::yurt_call_sites` is not enabled"
+        );
+        let sites = Arc::new(wasmtime_environ::CallSites {
+            requests,
+            answers: Default::default(),
+        });
+        let (bytes, _) = crate::compile::build_module_artifacts_with_call_sites::<Vec<u8>>(
+            self,
+            wasm,
+            None,
+            &(),
+            Some(sites.clone()),
+        )?;
+        let mut answers = core::mem::take(&mut *sites.answers.lock().unwrap());
+        for &func in sites.requests.keys() {
+            answers.entry(func).or_insert(FunctionCallSites {
+                declined: Some(FunctionDeclined::NotCompiled),
+                sites: Default::default(),
+            });
+        }
+        Ok((bytes, answers))
+    }
+
     /// Same as [`Engine::precompile_module`] except for a
     /// [`Component`](crate::component::Component)
     #[cfg(feature = "component-model")]

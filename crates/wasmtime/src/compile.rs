@@ -66,6 +66,21 @@ pub(crate) fn build_module_artifacts<T: FinishedObject>(
     T,
     Option<(CompiledModuleInfo, CompiledFunctionsTable, ModuleTypes)>,
 )> {
+    build_module_artifacts_with_call_sites(engine, wasm, dwarf_package, obj_state, None)
+}
+
+/// Like [`build_module_artifacts`], also handing `call_sites` to the
+/// compiler of each function.
+pub(crate) fn build_module_artifacts_with_call_sites<T: FinishedObject>(
+    engine: &Engine,
+    wasm: &[u8],
+    dwarf_package: Option<&[u8]>,
+    obj_state: &T::State,
+    call_sites: Option<std::sync::Arc<wasmtime_environ::CallSites>>,
+) -> Result<(
+    T,
+    Option<(CompiledModuleInfo, CompiledFunctionsTable, ModuleTypes)>,
+)> {
     let compiler = engine.try_compiler()?;
     let tunables = engine.tunables();
 
@@ -86,6 +101,7 @@ pub(crate) fn build_module_artifacts<T: FinishedObject>(
     .translate(parser, wasm)
     .context("failed to parse WebAssembly module")?;
     prepare_translation(engine, compiler, &mut translation, &mut types);
+    translation.call_sites = call_sites;
     let functions = mem::take(&mut translation.function_body_inputs);
 
     let compile_inputs = CompileInputs::for_module(&types, &translation, functions);

@@ -249,6 +249,11 @@ pub struct FuncEnvironment<'module_environment> {
     /// instrumentation, if any, and the builder containing its metadata.
     pub(crate) state_slot: Option<(ir::StackSlot, FrameStateSlotBuilder)>,
 
+    /// The calls of this function whose value locations were asked for.
+    pub(crate) call_sites: Option<crate::call_sites::Tracker>,
+    /// The same once the body is translated and the requests are made.
+    pub(crate) call_sites_pending: Option<crate::call_sites::Pending>,
+
     /// The next-srcloc: the location of the operator *after* this one
     /// (in original bytecode order, i.e., not accounting for
     /// nonlinear control flow). This is useful in cases where we need
@@ -326,6 +331,8 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
             stack_switching: StackSwitchingSupport::default(),
 
             state_slot: None,
+            call_sites: None,
+            call_sites_pending: None,
             next_srcloc: ir::SourceLoc::default(),
             wasm_module_offset: translation.wasm_module_offset,
 

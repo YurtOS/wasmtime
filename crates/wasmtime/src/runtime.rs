@@ -32,6 +32,14 @@ use core::pin::Pin;
 use core::task::{Context, Poll};
 
 mod bug;
+#[cfg(all(
+    test,
+    feature = "cranelift",
+    feature = "wat",
+    target_arch = "x86_64",
+    not(miri)
+))]
+mod call_sites_tests;
 
 #[macro_use]
 pub(crate) mod func;

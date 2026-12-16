@@ -115,7 +115,13 @@ impl FuncTranslator {
             .block_param_vars
             .insert(exit_block, return_vars);
 
+        if environ.call_sites.is_some() {
+            builder.record_var_entries();
+        }
         parse_function_body(validator, reader, &mut builder, environ)?;
+        if let Some(sites) = environ.call_sites.take() {
+            environ.call_sites_pending = Some(sites.finish(&mut builder));
+        }
 
         builder.finalize(environ.target_config());
         crate::alias_region::debug_assert_all_mem_insts_have_alias_regions(func);
@@ -333,7 +339,15 @@ fn parse_function_body(
             validate_op_and_get_operand_types(validator, environ, &mut operand_types, &op, pos)?;
 
         environ.before_translate_operator(&op, operand_types, builder)?;
+        let reachable = environ.is_reachable();
+        let site = match &mut environ.call_sites {
+            Some(sites) => sites.before(&op, reachable, validator, builder),
+            None => None,
+        };
         translate_operator(validator, &op, operand_types, builder, environ)?;
+        if let Some(site) = site {
+            environ.call_sites.as_mut().unwrap().after(site, builder);
+        }
         environ.after_translate_operator(&op, validator, builder)?;
     }
 
