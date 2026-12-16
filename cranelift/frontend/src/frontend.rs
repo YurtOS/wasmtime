@@ -285,6 +285,36 @@ impl fmt::Display for DefVariableError {
     }
 }
 
+/// Answers [`FunctionBuilder::var_at_block_entry`] for a builder that
+/// cannot change meanwhile, and keeps what it finds on the way: asking at
+/// every block of a function looks at each block a few times in all. What
+/// it finds on the way is kept for the variable asked about last only, so
+/// ask about one variable at a time; the answers asked for are all kept.
+pub struct VarEntries<'b, 'a> {
+    builder: &'b FunctionBuilder<'a>,
+    kept: crate::ssa::EntryAnswers,
+}
+
+impl VarEntries<'_, '_> {
+    /// The value of `var` on entry to `block`, as
+    /// [`FunctionBuilder::var_at_block_entry`] gives it.
+    pub fn get(&mut self, var: Variable, block: Block) -> Option<Value> {
+        let builder = self.builder;
+        let ssa = &builder.func_ctx.ssa;
+        ssa.var_at_entry_kept(builder.func, var, block, &mut self.kept)
+    }
+
+    /// How many blocks were looked at, counting a block again each time.
+    pub fn visits(&self) -> usize {
+        self.kept.visits
+    }
+
+    /// How many value aliases were followed.
+    pub fn alias_steps(&self) -> usize {
+        self.kept.alias_steps
+    }
+}
+
 /// This module allows you to create a function in Cranelift IR in a straightforward way, hiding
 /// all the complexity of its internal representation.
 ///
@@ -445,6 +475,36 @@ impl<'a> FunctionBuilder<'a> {
         assert!(ty != types::INVALID);
         assert!(ty.bytes() <= 16);
         self.func_ctx.ssa.mark_var_needs_stack_map(var);
+    }
+
+    /// Record what [`Self::var_at_block_entry`] needs. Call this before
+    /// building the function.
+    pub fn record_var_entries(&mut self) {
+        self.func_ctx.ssa.record_entry_params();
+    }
+
+    /// The definition of `var` in the current block so far, if it has one
+    /// there. Unlike [`Self::use_var`] this creates nothing.
+    pub fn var_in_current_block(&self, var: Variable) -> Option<Value> {
+        self.func_ctx.ssa.var_in_block(var, self.position.unwrap())
+    }
+
+    /// The value of `var` on entry to `block`, if the function as built
+    /// has one. Unlike [`Self::use_var`] this creates nothing, and so it
+    /// has no answer where different definitions meet and nothing read
+    /// the variable afterwards. It needs [`Self::record_var_entries`], and
+    /// the predecessors of `block` to be filled and sealed: ask when the
+    /// function is complete, before [`Self::finalize`].
+    pub fn var_at_block_entry(&self, var: Variable, block: Block) -> Option<Value> {
+        self.func_ctx.ssa.var_at_entry(self.func, var, block)
+    }
+
+    /// A reader of [`Self::var_at_block_entry`] that keeps its answers.
+    pub fn var_entries(&self) -> VarEntries<'_, 'a> {
+        VarEntries {
+            builder: self,
+            kept: Default::default(),
+        }
     }
 
     /// Returns the Cranelift IR necessary to use a previously defined user
@@ -1229,6 +1289,657 @@ mod tests {
     use cranelift_codegen::settings;
     use cranelift_codegen::verifier::verify_function;
     use target_lexicon::PointerWidth;
+
+    #[test]
+    fn var_at_block_entry_creates_nothing() {
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.extend([AbiParam::new(I32); 3]);
+        let mut fn_ctx = FunctionBuilderContext::new();
+        let mut func = Function::with_name_signature(UserFuncName::testcase("entries"), sig);
+        let mut builder = FunctionBuilder::new(&mut func, &mut fn_ctx);
+        builder.record_var_entries();
+        let [entry, then, merge, header, body, exit] =
+            core::array::from_fn(|_| builder.create_block());
+        let [same, changed, read] = core::array::from_fn(|_| builder.declare_var(I32));
+
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let [a, b, c] = core::array::from_fn(|i| builder.block_params(entry)[i]);
+        for var in [same, changed, read] {
+            builder.def_var(var, a);
+        }
+        assert_eq!(builder.var_in_current_block(same), Some(a));
+        builder.ins().brif(a, then, &[], merge, &[]);
+
+        builder.switch_to_block(then);
+        builder.seal_block(then);
+        assert_eq!(builder.var_in_current_block(same), None);
+        builder.def_var(changed, b);
+        builder.def_var(read, b);
+        builder.ins().jump(merge, &[]);
+
+        // Two definitions of `changed` and of `read` meet here. Only
+        // `read` is read, and then defined again.
+        builder.switch_to_block(merge);
+        builder.seal_block(merge);
+        let param = builder.use_var(read);
+        builder.def_var(read, c);
+        builder.ins().jump(header, &[]);
+
+        // A loop that defines `changed` only after its last use.
+        builder.switch_to_block(header);
+        builder.ins().brif(a, body, &[], exit, &[]);
+        builder.switch_to_block(body);
+        builder.seal_block(body);
+        builder.ins().jump(header, &[]);
+        builder.seal_block(header);
+        builder.switch_to_block(exit);
+        builder.seal_block(exit);
+        builder.ins().return_(&[]);
+
+        let before = builder.func.display().to_string();
+        assert_eq!(builder.var_at_block_entry(same, then), Some(a));
+        assert_eq!(builder.var_at_block_entry(same, merge), Some(a));
+        assert_eq!(builder.var_at_block_entry(changed, merge), None);
+        assert_eq!(builder.var_at_block_entry(read, merge), Some(param));
+        assert_eq!(builder.block_params(merge), [param]);
+        // Around the loop comes what entered it.
+        for block in [header, body, exit] {
+            assert_eq!(builder.var_at_block_entry(same, block), Some(a));
+            assert_eq!(builder.var_at_block_entry(read, block), Some(c));
+            assert_eq!(builder.var_at_block_entry(changed, block), None);
+        }
+        assert_eq!(builder.func.display().to_string(), before);
+        builder.finalize(systemv_frontend_config());
+    }
+
+    /// Successive `if`s with a question in each arm: every answer leads
+    /// back through all the blocks before it, which must not be walked
+    /// again for each.
+    #[test]
+    fn var_entries_look_at_each_block_a_few_times() {
+        const ARMS: usize = 500;
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(I32));
+        let mut fn_ctx = FunctionBuilderContext::new();
+        let mut func = Function::with_name_signature(UserFuncName::testcase("ifs"), sig);
+        let mut builder = FunctionBuilder::new(&mut func, &mut fn_ctx);
+        builder.record_var_entries();
+        let entry = builder.create_block();
+        let same = builder.declare_var(I32);
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let a = builder.block_params(entry)[0];
+        builder.def_var(same, a);
+        let mut arms = alloc::vec::Vec::new();
+        for _ in 0..ARMS {
+            let [then, merge] = core::array::from_fn(|_| builder.create_block());
+            builder.ins().brif(a, then, &[], merge, &[]);
+            builder.switch_to_block(then);
+            builder.seal_block(then);
+            builder.ins().jump(merge, &[]);
+            builder.switch_to_block(merge);
+            builder.seal_block(merge);
+            arms.push(then);
+        }
+        builder.ins().return_(&[]);
+
+        let mut entries = builder.var_entries();
+        for &then in &arms {
+            assert_eq!(entries.get(same, then), Some(a));
+        }
+        assert!(entries.visits() <= 4 * ARMS, "{}", entries.visits());
+        // And from the last arm back, with nothing known.
+        let mut entries = builder.var_entries();
+        for &then in arms.iter().rev() {
+            assert_eq!(entries.get(same, then), Some(a));
+        }
+        assert!(entries.visits() <= 4 * ARMS, "{}", entries.visits());
+        builder.finalize(systemv_frontend_config());
+    }
+
+    /// Many variables asked about at the end of a run of `if`s: the
+    /// answers kept grow with the blocks, not with the blocks times the
+    /// variables.
+    #[test]
+    fn var_entries_keep_answers_for_one_variable() {
+        const ARMS: usize = 200;
+        const VARS: usize = 50;
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(I32));
+        let mut fn_ctx = FunctionBuilderContext::new();
+        let mut func = Function::with_name_signature(UserFuncName::testcase("ifs"), sig);
+        let mut builder = FunctionBuilder::new(&mut func, &mut fn_ctx);
+        builder.record_var_entries();
+        let entry = builder.create_block();
+        let vars: [Variable; VARS] = core::array::from_fn(|_| builder.declare_var(I32));
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let a = builder.block_params(entry)[0];
+        for var in vars {
+            builder.def_var(var, a);
+        }
+        let mut last = entry;
+        for _ in 0..ARMS {
+            let [then, merge] = core::array::from_fn(|_| builder.create_block());
+            builder.ins().brif(a, then, &[], merge, &[]);
+            builder.switch_to_block(then);
+            builder.seal_block(then);
+            builder.ins().jump(merge, &[]);
+            builder.switch_to_block(merge);
+            builder.seal_block(merge);
+            last = merge;
+        }
+        builder.ins().return_(&[]);
+
+        let blocks = 1 + 2 * ARMS;
+        let mut entries = builder.var_entries();
+        let mut most = 0;
+        for var in vars {
+            assert_eq!(entries.get(var, last), Some(a));
+            most = most.max(entries.kept.kept());
+        }
+        assert!(most <= blocks, "{most} answers kept for {blocks} blocks");
+        assert!(
+            entries.visits() <= 4 * blocks * VARS,
+            "{}",
+            entries.visits()
+        );
+        builder.finalize(systemv_frontend_config());
+    }
+
+    /// Two nested loops. Whatever was asked before, the kept answers are
+    /// those of a search that starts with nothing known.
+    #[test]
+    fn var_entries_agree_with_a_fresh_search_in_loops() {
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.extend([AbiParam::new(I32); 4]);
+        let mut fn_ctx = FunctionBuilderContext::new();
+        let mut func = Function::with_name_signature(UserFuncName::testcase("loops"), sig);
+        let mut builder = FunctionBuilder::new(&mut func, &mut fn_ctx);
+        builder.record_var_entries();
+        let blocks: [cranelift_codegen::ir::Block; 9] =
+            core::array::from_fn(|_| builder.create_block());
+        let [
+            entry,
+            outer,
+            first,
+            inner,
+            body,
+            inner_latch,
+            after,
+            latch,
+            exit,
+        ] = blocks;
+        // Defined at the entry only; in the inner body; in the outer
+        // latch; in the outer header; and read in the outer header.
+        let vars: [Variable; 5] = core::array::from_fn(|_| builder.declare_var(I32));
+        let [same, in_inner, in_latch, in_header, read] = vars;
+
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let [a, b, c, d] = core::array::from_fn(|i| builder.block_params(entry)[i]);
+        for var in vars {
+            builder.def_var(var, a);
+        }
+        builder.ins().jump(outer, &[]);
+
+        builder.switch_to_block(outer);
+        let param = builder.use_var(read);
+        builder.def_var(in_header, d);
+        builder.ins().jump(first, &[]);
+        builder.switch_to_block(first);
+        builder.seal_block(first);
+        builder.ins().jump(inner, &[]);
+        builder.switch_to_block(inner);
+        builder.ins().brif(a, body, &[], after, &[]);
+        builder.switch_to_block(body);
+        builder.seal_block(body);
+        builder.def_var(in_inner, b);
+        builder.ins().jump(inner_latch, &[]);
+        builder.switch_to_block(inner_latch);
+        builder.seal_block(inner_latch);
+        builder.ins().jump(inner, &[]);
+        builder.seal_block(inner);
+        builder.switch_to_block(after);
+        builder.seal_block(after);
+        builder.ins().brif(a, latch, &[], exit, &[]);
+        builder.switch_to_block(latch);
+        builder.seal_block(latch);
+        builder.def_var(in_latch, c);
+        builder.def_var(read, c);
+        builder.ins().jump(outer, &[]);
+        builder.seal_block(outer);
+        builder.switch_to_block(exit);
+        builder.seal_block(exit);
+        builder.ins().return_(&[]);
+
+        // A few answers by hand.
+        assert_eq!(builder.var_at_block_entry(same, exit), Some(a));
+        assert_eq!(builder.var_at_block_entry(in_inner, inner), None);
+        assert_eq!(builder.var_at_block_entry(in_inner, inner_latch), Some(b));
+        assert_eq!(builder.var_at_block_entry(in_latch, outer), None);
+        assert_eq!(builder.var_at_block_entry(in_header, outer), None);
+        assert_eq!(builder.var_at_block_entry(in_header, inner), Some(d));
+        assert_eq!(builder.var_at_block_entry(in_header, body), Some(d));
+        assert_eq!(builder.var_at_block_entry(read, outer), Some(param));
+        assert_eq!(builder.var_at_block_entry(read, exit), Some(param));
+
+        // Every question, in several orders, one reader for each order.
+        let mut questions = alloc::vec::Vec::new();
+        for var in vars {
+            for block in blocks {
+                questions.push((var, block));
+            }
+        }
+        for step in [1, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43] {
+            let mut entries = builder.var_entries();
+            for i in 0..questions.len() {
+                let (var, block) = questions[i * step % questions.len()];
+                assert_eq!(
+                    entries.get(var, block),
+                    builder.var_at_block_entry(var, block),
+                    "step {step}: {var:?} at {block}"
+                );
+            }
+        }
+        builder.finalize(systemv_frontend_config());
+    }
+
+    /// `loops` nested loops around `arms` successive `if`s, with the
+    /// question asked at the innermost header: every path through the
+    /// `if`s comes back to a header that is being searched.
+    fn loops_around_ifs(loops: usize, arms: usize) -> usize {
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(I32));
+        let mut fn_ctx = FunctionBuilderContext::new();
+        let mut func = Function::with_name_signature(UserFuncName::testcase("loops"), sig);
+        let mut builder = FunctionBuilder::new(&mut func, &mut fn_ctx);
+        builder.record_var_entries();
+        let entry = builder.create_block();
+        let [same, changed] = core::array::from_fn(|_| builder.declare_var(I32));
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let a = builder.block_params(entry)[0];
+        builder.def_var(same, a);
+        builder.def_var(changed, a);
+        let mut headers = alloc::vec::Vec::new();
+        for _ in 0..loops {
+            let header = builder.create_block();
+            builder.ins().jump(header, &[]);
+            builder.switch_to_block(header);
+            headers.push(header);
+        }
+        let mut last = *headers.last().unwrap();
+        for i in 0..arms {
+            let [then, merge] = core::array::from_fn(|_| builder.create_block());
+            builder.ins().brif(a, then, &[], merge, &[]);
+            builder.switch_to_block(then);
+            builder.seal_block(then);
+            if i == arms / 2 {
+                let other = builder.ins().iconst(I32, 1);
+                builder.def_var(changed, other);
+            }
+            builder.ins().jump(merge, &[]);
+            builder.switch_to_block(merge);
+            builder.seal_block(merge);
+            last = merge;
+        }
+        for &header in headers.iter().rev() {
+            let next = builder.create_block();
+            builder.ins().brif(a, header, &[], next, &[]);
+            builder.seal_block(header);
+            builder.switch_to_block(next);
+            builder.seal_block(next);
+        }
+        builder.ins().return_(&[]);
+
+        let mut entries = builder.var_entries();
+        let inner = *headers.last().unwrap();
+        assert_eq!(entries.get(same, inner), Some(a));
+        assert_eq!(entries.get(changed, inner), None);
+        assert_eq!(entries.get(same, last), Some(a));
+        assert_eq!(entries.get(changed, last), None);
+        let visits = entries.visits();
+        builder.finalize(systemv_frontend_config());
+        visits
+    }
+
+    /// The blocks looked at grow with the function, not with the number
+    /// of paths through it.
+    #[test]
+    fn var_entries_in_loops_look_at_each_block_a_few_times() {
+        for arms in [16, 200, 2000] {
+            for loops in [1, 3] {
+                let visits = loops_around_ifs(loops, arms);
+                let blocks = 1 + 2 * loops + 2 * arms;
+                assert!(visits <= 4 * blocks, "{loops} loops, {arms} arms: {visits}");
+            }
+        }
+    }
+
+    /// Two predecessors of a block define each variable differently and
+    /// a third follows a long chain of empty blocks. Once two values are
+    /// seen nothing more can change the answer, and the chain is not
+    /// searched.
+    #[test]
+    fn var_entries_stop_at_two_values() {
+        const VARS: usize = 50;
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.extend([AbiParam::new(I32); 2]);
+        let mut fn_ctx = FunctionBuilderContext::new();
+        let mut func = Function::with_name_signature(UserFuncName::testcase("join"), sig);
+        let mut builder = FunctionBuilder::new(&mut func, &mut fn_ctx);
+        builder.record_var_entries();
+        let [entry, first, second, third, join] = core::array::from_fn(|_| builder.create_block());
+        let vars: [Variable; VARS] = core::array::from_fn(|_| builder.declare_var(I32));
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let [a, b] = core::array::from_fn(|i| builder.block_params(entry)[i]);
+        for var in vars {
+            builder.def_var(var, a);
+        }
+        let tested = builder.create_block();
+        builder.ins().brif(a, first, &[], tested, &[]);
+        builder.switch_to_block(tested);
+        builder.seal_block(tested);
+        builder.ins().brif(b, second, &[], third, &[]);
+        for (block, value) in [(first, a), (second, b)] {
+            builder.switch_to_block(block);
+            builder.seal_block(block);
+            for var in vars {
+                builder.def_var(var, value);
+            }
+            builder.ins().jump(join, &[]);
+        }
+        builder.switch_to_block(third);
+        builder.seal_block(third);
+        for _ in 0..400 {
+            let next = builder.create_block();
+            builder.ins().jump(next, &[]);
+            builder.switch_to_block(next);
+            builder.seal_block(next);
+        }
+        builder.ins().jump(join, &[]);
+        builder.switch_to_block(join);
+        builder.seal_block(join);
+        builder.ins().return_(&[]);
+
+        let mut entries = builder.var_entries();
+        for var in vars {
+            assert_eq!(entries.get(var, join), None);
+            assert_eq!(builder.var_at_block_entry(var, join), None);
+        }
+        assert_eq!(entries.visits(), VARS);
+        builder.finalize(systemv_frontend_config());
+    }
+
+    /// A block in a loop that finds two values has its answer, and so has
+    /// the loop's header that was asked: the header's other predecessor,
+    /// behind a long run of blocks, is not looked at.
+    #[test]
+    fn var_entries_stop_at_two_values_in_a_loop() {
+        const VARS: usize = 50;
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.extend([AbiParam::new(I32); 2]);
+        let mut fn_ctx = FunctionBuilderContext::new();
+        let mut func = Function::with_name_signature(UserFuncName::testcase("loop"), sig);
+        let mut builder = FunctionBuilder::new(&mut func, &mut fn_ctx);
+        builder.record_var_entries();
+        let [entry, first, second, third, header, body, exit] =
+            core::array::from_fn(|_| builder.create_block());
+        let vars: [Variable; VARS] = core::array::from_fn(|_| builder.declare_var(I32));
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let [a, b] = core::array::from_fn(|i| builder.block_params(entry)[i]);
+        for var in vars {
+            builder.def_var(var, a);
+        }
+        let tested = builder.create_block();
+        builder.ins().brif(a, first, &[], tested, &[]);
+        builder.switch_to_block(tested);
+        builder.seal_block(tested);
+        builder.ins().brif(b, second, &[], third, &[]);
+        // The header is the body's first predecessor, and the body the
+        // header's.
+        builder.switch_to_block(header);
+        builder.ins().brif(a, body, &[], exit, &[]);
+        for (block, value) in [(first, a), (second, b)] {
+            builder.switch_to_block(block);
+            builder.seal_block(block);
+            for var in vars {
+                builder.def_var(var, value);
+            }
+            builder.ins().jump(body, &[]);
+        }
+        builder.switch_to_block(body);
+        builder.seal_block(body);
+        builder.ins().jump(header, &[]);
+        builder.switch_to_block(third);
+        builder.seal_block(third);
+        for _ in 0..400 {
+            let next = builder.create_block();
+            builder.ins().jump(next, &[]);
+            builder.switch_to_block(next);
+            builder.seal_block(next);
+        }
+        builder.ins().jump(header, &[]);
+        builder.seal_block(header);
+        builder.switch_to_block(exit);
+        builder.seal_block(exit);
+        builder.ins().return_(&[]);
+
+        let mut entries = builder.var_entries();
+        for var in vars {
+            assert_eq!(entries.get(var, header), None);
+            assert_eq!(builder.var_at_block_entry(var, header), None);
+            assert_eq!(entries.get(var, body), None);
+        }
+        assert_eq!(entries.visits(), 2 * VARS);
+        builder.finalize(systemv_frontend_config());
+    }
+
+    /// Nested loops whose headers each read a variable nothing changes
+    /// and leave for one block. Sealing them from the inside makes each
+    /// header's value an alias of the next one out, and the block they
+    /// leave for is reached by all of them: each alias is followed once.
+    #[test]
+    fn var_entries_follow_each_alias_once() {
+        const LOOPS: usize = 300;
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(I32));
+        let mut fn_ctx = FunctionBuilderContext::new();
+        let mut func = Function::with_name_signature(UserFuncName::testcase("nest"), sig);
+        let mut builder = FunctionBuilder::new(&mut func, &mut fn_ctx);
+        builder.record_var_entries();
+        let [entry, exit] = core::array::from_fn(|_| builder.create_block());
+        let var = builder.declare_var(I32);
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let a = builder.block_params(entry)[0];
+        builder.def_var(var, a);
+        let mut headers = alloc::vec::Vec::new();
+        for _ in 0..LOOPS {
+            let [header, inside] = core::array::from_fn(|_| builder.create_block());
+            builder.ins().jump(header, &[]);
+            builder.switch_to_block(header);
+            let read = builder.use_var(var);
+            builder.ins().brif(read, exit, &[], inside, &[]);
+            builder.switch_to_block(inside);
+            builder.seal_block(inside);
+            headers.push(header);
+        }
+        builder.ins().jump(exit, &[]);
+        for &header in headers.iter().rev() {
+            builder.seal_block(header);
+        }
+        builder.switch_to_block(exit);
+        builder.seal_block(exit);
+        builder.ins().return_(&[]);
+
+        let mut entries = builder.var_entries();
+        assert_eq!(entries.get(var, exit), Some(a));
+        assert_eq!(builder.var_at_block_entry(var, exit), Some(a));
+        assert!(
+            entries.alias_steps() >= LOOPS / 2,
+            "{}",
+            entries.alias_steps()
+        );
+        assert!(
+            entries.alias_steps() <= 4 * LOOPS,
+            "{}",
+            entries.alias_steps()
+        );
+        builder.finalize(systemv_frontend_config());
+    }
+
+    /// Every function of four blocks whose blocks return, jump or branch,
+    /// with each block but the first defining the variable as one of two
+    /// values, reading it or leaving it alone. In three orders of the
+    /// questions, the kept answers are those of a fresh search.
+    #[test]
+    fn var_entries_agree_with_a_fresh_search_in_every_small_function() {
+        const BLOCKS: usize = 4;
+        // What ends a block: nothing more, a jump, or a branch to two
+        // blocks. No block goes to the first.
+        let mut ends = alloc::vec![(0, 0)];
+        for first in 1..BLOCKS {
+            for second in first..BLOCKS {
+                ends.push((first, second));
+            }
+            ends.push((first, 0));
+        }
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.extend([AbiParam::new(I32); 2]);
+        let mut fn_ctx = FunctionBuilderContext::new();
+        let mut functions = 0;
+        let mut answers = [0usize; 2];
+        for shape in 0..ends.len().pow(BLOCKS as u32) {
+            for placing in 0..4usize.pow(BLOCKS as u32 - 1) {
+                let mut func =
+                    Function::with_name_signature(UserFuncName::testcase("small"), sig.clone());
+                let mut builder = FunctionBuilder::new(&mut func, &mut fn_ctx);
+                builder.record_var_entries();
+                let blocks: [cranelift_codegen::ir::Block; BLOCKS] =
+                    core::array::from_fn(|_| builder.create_block());
+                let var = builder.declare_var(I32);
+                builder.append_block_params_for_function_params(blocks[0]);
+                let values: [Value; 2] =
+                    core::array::from_fn(|i| builder.block_params(blocks[0])[i]);
+                let (mut ends_left, mut placing_left) = (shape, placing);
+                for (i, &block) in blocks.iter().enumerate() {
+                    builder.switch_to_block(block);
+                    if i == 0 {
+                        builder.def_var(var, values[0]);
+                    } else {
+                        match placing_left % 4 {
+                            0 => {}
+                            1 => builder.def_var(var, values[0]),
+                            2 => builder.def_var(var, values[1]),
+                            _ => {
+                                builder.use_var(var);
+                            }
+                        }
+                        placing_left /= 4;
+                    }
+                    match ends[ends_left % ends.len()] {
+                        (0, _) => builder.ins().return_(&[]),
+                        (to, 0) => builder.ins().jump(blocks[to], &[]),
+                        (to, other) => {
+                            builder
+                                .ins()
+                                .brif(values[0], blocks[to], &[], blocks[other], &[])
+                        }
+                    };
+                    ends_left /= ends.len();
+                }
+                builder.seal_all_blocks();
+                for order in 0..3 {
+                    let mut entries = builder.var_entries();
+                    for i in 0..BLOCKS {
+                        let block = match order {
+                            0 => blocks[i],
+                            1 => blocks[BLOCKS - 1 - i],
+                            _ => blocks[(i + 2) % BLOCKS],
+                        };
+                        let fresh = builder.var_at_block_entry(var, block);
+                        assert_eq!(
+                            entries.get(var, block),
+                            fresh,
+                            "shape {shape}, placing {placing}, order {order}, {block}"
+                        );
+                        answers[usize::from(fresh.is_some())] += 1;
+                    }
+                    assert!(entries.visits() <= BLOCKS);
+                }
+                builder.finalize(systemv_frontend_config());
+                functions += 1;
+            }
+        }
+        assert_eq!(functions, ends.len().pow(BLOCKS as u32) * 64);
+        // Both kinds of answer are common.
+        assert!(
+            answers[0] > functions && answers[1] > functions,
+            "{answers:?}"
+        );
+    }
+
+    #[test]
+    fn var_entries_search_once_for_each_question() {
+        let mut sig = Signature::new(CallConv::SystemV);
+        sig.params.push(AbiParam::new(I32));
+        let mut fn_ctx = FunctionBuilderContext::new();
+        let mut func = Function::with_name_signature(UserFuncName::testcase("chain"), sig);
+        let mut builder = FunctionBuilder::new(&mut func, &mut fn_ctx);
+        builder.record_var_entries();
+        let entry = builder.create_block();
+        let [same, changed] = core::array::from_fn(|_| builder.declare_var(I32));
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let a = builder.block_params(entry)[0];
+        builder.def_var(same, a);
+        builder.def_var(changed, a);
+        // A chain of diamonds; one arm of the first defines `changed`.
+        let mut last = entry;
+        for i in 0..200 {
+            let [then, merge] = core::array::from_fn(|_| builder.create_block());
+            builder.ins().brif(a, then, &[], merge, &[]);
+            builder.switch_to_block(then);
+            builder.seal_block(then);
+            if i == 0 {
+                let other = builder.ins().iconst(I32, 1);
+                builder.def_var(changed, other);
+            }
+            builder.ins().jump(merge, &[]);
+            builder.switch_to_block(merge);
+            builder.seal_block(merge);
+            last = merge;
+        }
+        builder.ins().return_(&[]);
+
+        let mut entries = builder.var_entries();
+        assert_eq!(entries.get(same, last), Some(a));
+        assert_eq!(entries.get(changed, last), None);
+        // One search for each variable, whether or not it had an answer.
+        let visits = entries.visits();
+        for _ in 0..200 {
+            assert_eq!(entries.get(same, last), Some(a));
+            assert_eq!(entries.get(changed, last), None);
+        }
+        assert_eq!(entries.visits(), visits);
+        assert_eq!(entries.get(same, entry), None);
+        assert_eq!(entries.visits(), visits + 1);
+        builder.finalize(systemv_frontend_config());
+    }
 
     fn sample_function(lazy_seal: bool) {
         let mut sig = Signature::new(CallConv::SystemV);

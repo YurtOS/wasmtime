@@ -8,6 +8,7 @@
 //! <https://link.springer.com/content/pdf/10.1007/978-3-642-37051-9_6.pdf>
 
 use crate::Variable;
+use alloc::collections::BTreeMap;
 use alloc::{vec, vec::Vec};
 use core::mem;
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
@@ -16,6 +17,90 @@ use cranelift_codegen::ir::immediates::{Ieee16, Ieee32, Ieee64, Ieee128};
 use cranelift_codegen::ir::types::{F16, F32, F64, F128, I64, I128};
 use cranelift_codegen::ir::{Block, Function, Inst, InstBuilder, Type, Value};
 use cranelift_codegen::packed_option::PackedOption;
+
+/// What reaches the entry of a block for a variable.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reaching {
+    Nothing,
+    One(Value),
+    Several,
+}
+
+impl Reaching {
+    fn join(self, other: Reaching) -> Reaching {
+        match (self, other) {
+            (Reaching::Nothing, other) | (other, Reaching::Nothing) => other,
+            (Reaching::One(a), Reaching::One(b)) if a == b => self,
+            _ => Reaching::Several,
+        }
+    }
+
+    fn value(self) -> Option<Value> {
+        match self {
+            Reaching::One(value) => Some(value),
+            Reaching::Nothing | Reaching::Several => None,
+        }
+    }
+}
+
+/// The answers [`SSABuilder::var_at_entry_kept`] keeps between calls.
+#[derive(Default)]
+pub struct EntryAnswers {
+    /// The answer to each question asked, one per question.
+    asked: BTreeMap<(u32, Block), Reaching>,
+    /// The variable whose answers are kept in `known`.
+    var: Option<Variable>,
+    /// What reaches each block that a search for `var` looked at.
+    known: BTreeMap<Block, Reaching>,
+    /// Blocks looked at, counting a block again each time.
+    pub visits: usize,
+    /// What each alias met so far stands for. The function's own table
+    /// of aliases is left as it is.
+    aliases: BTreeMap<Value, Value>,
+    /// Aliases followed.
+    pub alias_steps: usize,
+}
+
+impl EntryAnswers {
+    /// How many block answers are kept.
+    #[cfg(test)]
+    pub(crate) fn kept(&self) -> usize {
+        self.known.len()
+    }
+
+    /// The value that `value` stands for, as
+    /// [`DataFlowGraph::resolve_aliases`](cranelift_codegen::ir::DataFlowGraph::resolve_aliases)
+    /// gives it.
+    fn resolve(&mut self, func: &Function, value: Value) -> Value {
+        // Follow the chain as far as it is new, then note where it ends
+        // for every alias on the way.
+        let mut end = value;
+        let mut new = 0;
+        loop {
+            if let Some(&known) = self.aliases.get(&end) {
+                end = known;
+                break;
+            }
+            let Some(next) = func.dfg.value_alias_dest_for_serialization(end) else {
+                break;
+            };
+            new += 1;
+            // A chain longer than there are values goes round.
+            if new > func.dfg.num_values() {
+                panic!("Value alias loop detected for {value}");
+            }
+            end = next;
+        }
+        self.alias_steps += new;
+        let mut alias = value;
+        for _ in 0..new {
+            let next = func.dfg.value_alias_dest_for_serialization(alias).unwrap();
+            self.aliases.insert(alias, end);
+            alias = next;
+        }
+        end
+    }
+}
 
 /// Structure containing the data relevant the construction of SSA for a given function.
 ///
@@ -63,6 +148,10 @@ pub struct SSABuilder {
 
     /// Storage for predecessor definitions.
     inst_pool: ListPool<Inst>,
+
+    /// The block parameters created for variables, when recorded: a later
+    /// definition in the same block replaces the entry in `variables`.
+    entry_params: Option<BTreeMap<(u32, Block), Value>>,
 }
 
 /// Side effects of a `use_var` or a `seal_block` method call.
@@ -121,6 +210,7 @@ impl SSABuilder {
         self.ssa_blocks.clear();
         self.variable_pool.clear();
         self.inst_pool.clear();
+        self.entry_params = None;
         debug_assert!(self.calls.is_empty());
         debug_assert!(self.results.is_empty());
         debug_assert!(self.side_effects.is_empty());
@@ -217,6 +307,179 @@ impl SSABuilder {
     pub fn def_var(&mut self, var: Variable, val: Value, block: Block) {
         self.variables[var][block] = PackedOption::from(val);
         self.record_stack_map_binding(var, val);
+    }
+
+    /// Record the block parameters created for variables from now on, for
+    /// [`Self::var_at_entry`].
+    pub fn record_entry_params(&mut self) {
+        self.entry_params.get_or_insert_default();
+    }
+
+    /// The definition of `var` in `block` so far, if it has one there.
+    pub fn var_in_block(&self, var: Variable, block: Block) -> Option<Value> {
+        self.variables[var][block].expand()
+    }
+
+    /// The value of `var` on entry to `block`, if the function as built
+    /// has one, without creating anything: the block parameter made for
+    /// it there, or the one definition that reaches the block on every
+    /// path. `None` if different definitions meet at a block that got no
+    /// parameter because nothing read the variable after it, or if a
+    /// block on the way is not sealed. Call
+    /// [`Self::record_entry_params`] before building, and this once the
+    /// predecessors of `block` are filled.
+    pub fn var_at_entry(&self, func: &Function, var: Variable, block: Block) -> Option<Value> {
+        let entry_params = self.entry_params.as_ref()?;
+        let mut found = None;
+        let mut visited = EntitySet::new();
+        let mut entries = vec![block];
+        while let Some(block) = entries.pop() {
+            if !visited.insert(block) {
+                continue;
+            }
+            let mut reaching = |value: Value| {
+                let value = func.dfg.resolve_aliases(value);
+                *found.get_or_insert(value) == value
+            };
+            if let Some(&param) = entry_params.get(&(var.as_u32(), block)) {
+                if !reaching(param) {
+                    return None;
+                }
+                continue;
+            }
+            if !self.is_sealed(block) {
+                return None;
+            }
+            for &branch in self.predecessors(block) {
+                let pred = func.layout.inst_block(branch)?;
+                match self.variables[var][pred].expand() {
+                    Some(value) if !reaching(value) => return None,
+                    Some(_) => {}
+                    None => entries.push(pred),
+                }
+            }
+        }
+        found
+    }
+
+    /// [`Self::var_at_entry`] with the answers it finds on the way kept in
+    /// `kept`, for a function that does not change between calls. Every
+    /// block a search looks at gets its answer, so no block is looked at
+    /// twice for one variable. The blocks' answers are kept for the
+    /// variable asked about last only, so that they take memory for the
+    /// blocks and not for the blocks times the variables: ask about one
+    /// variable at a time. The answer to each question asked is kept.
+    pub fn var_at_entry_kept(
+        &self,
+        func: &Function,
+        var: Variable,
+        block: Block,
+        kept: &mut EntryAnswers,
+    ) -> Option<Value> {
+        let entry_params = self.entry_params.as_ref()?;
+        let key = |block| (var.as_u32(), block);
+        if let Some(asked) = kept.asked.get(&key(block)) {
+            return asked.value();
+        }
+        if kept.var != Some(var) {
+            kept.known.clear();
+            kept.var = Some(var);
+        }
+        if let Some(&known) = kept.known.get(&block) {
+            kept.asked.insert(key(block), known);
+            return known.value();
+        }
+        // What reaches a block is what its predecessors define and what
+        // reaches those that define nothing. Blocks that lead round to
+        // each other that way are reached by the same values, so this is
+        // Tarjan's search for strongly connected components: `open`
+        // holds the blocks whose component is not complete, each with
+        // what was found from it so far, and a block's `low` is the
+        // earliest open block that it leads to. When a block leads to
+        // none before itself, it and the open blocks after it are one
+        // component, and what was found from any of them reaches all.
+        struct Frame {
+            at: usize,
+            next: usize,
+            low: usize,
+        }
+        let mut open: Vec<(Block, Reaching)> = Vec::new();
+        let mut places: BTreeMap<Block, usize> = BTreeMap::new();
+        let mut stack: Vec<Frame> = Vec::new();
+        let enter = |block,
+                     open: &mut Vec<(Block, Reaching)>,
+                     places: &mut BTreeMap<Block, usize>,
+                     stack: &mut Vec<Frame>,
+                     kept: &mut EntryAnswers| {
+            kept.visits += 1;
+            // A parameter made for the variable is the answer, and a
+            // block that is not sealed has none; neither looks further.
+            let (reaching, next) = match entry_params.get(&key(block)) {
+                Some(&param) => (Reaching::One(kept.resolve(func, param)), usize::MAX),
+                None if !self.is_sealed(block) => (Reaching::Several, usize::MAX),
+                None => (Reaching::Nothing, 0),
+            };
+            let at = open.len();
+            places.insert(block, at);
+            open.push((block, reaching));
+            stack.push(Frame { at, next, low: at });
+        };
+        enter(block, &mut open, &mut places, &mut stack, kept);
+        loop {
+            let frame = stack.last_mut().unwrap();
+            let preds = self.predecessors(open[frame.at].0);
+            let mut deeper = None;
+            // Two values stay two whatever else is found.
+            while frame.next < preds.len() && open[frame.at].1 != Reaching::Several {
+                let branch = preds[frame.next];
+                frame.next += 1;
+                let found = match func.layout.inst_block(branch) {
+                    None => Reaching::Several,
+                    Some(pred) => {
+                        if let Some(value) = self.variables[var][pred].expand() {
+                            Reaching::One(kept.resolve(func, value))
+                        } else if let Some(&known) = kept.known.get(&pred) {
+                            known
+                        } else if let Some(&place) = places.get(&pred) {
+                            frame.low = frame.low.min(place);
+                            Reaching::Nothing
+                        } else {
+                            deeper = Some(pred);
+                            break;
+                        }
+                    }
+                };
+                open[frame.at].1 = open[frame.at].1.join(found);
+            }
+            if let Some(pred) = deeper {
+                enter(pred, &mut open, &mut places, &mut stack, kept);
+                continue;
+            }
+            let Frame { at, low, .. } = stack.pop().unwrap();
+            if low < at && open[at].1 != Reaching::Several {
+                // Part of a component that an earlier block completes.
+                let parent = stack.last_mut().unwrap();
+                parent.low = parent.low.min(low);
+                continue;
+            }
+            // Otherwise the block completes a component, or it was cut
+            // short at two values. Those reach every block that is still
+            // open after it as well: each of them leads back to this
+            // block or to one before it that leads here.
+            let mut reaching = Reaching::Nothing;
+            for &(_, found) in &open[at..] {
+                reaching = reaching.join(found);
+            }
+            for (block, _) in open.drain(at..) {
+                places.remove(&block);
+                kept.known.insert(block, reaching);
+            }
+            let Some(parent) = stack.last() else {
+                kept.asked.insert(key(block), reaching);
+                return reaching.value();
+            };
+            open[parent.at].1 = open[parent.at].1.join(reaching);
+        }
     }
 
     /// Mark `var` as needing its bindings tracked for stack maps.
@@ -365,6 +628,9 @@ impl SSABuilder {
         // find a usable definition. So create one.
         let val = func.dfg.append_block_param(block, ty);
         var_defs[block] = PackedOption::from(val);
+        if let Some(entry_params) = &mut self.entry_params {
+            entry_params.insert((var.as_u32(), block), val);
+        }
         self.record_stack_map_binding(var, val);
 
         // Now every predecessor needs to pass its definition of this variable to the newly added
@@ -660,7 +926,7 @@ impl SSABuilder {
 #[cfg(test)]
 mod tests {
     use crate::Variable;
-    use crate::ssa::SSABuilder;
+    use crate::ssa::{EntryAnswers, SSABuilder};
     use cranelift_codegen::cursor::{Cursor, FuncCursor};
     use cranelift_codegen::entity::EntityRef;
     use cranelift_codegen::ir;
@@ -1380,5 +1646,21 @@ mod tests {
 
         // The sealing algorithm would enter a infinite loop here
         ssa.seal_all_blocks(&mut func);
+    }
+
+    /// Two values that are aliases of each other are not valid, and
+    /// following them stops, as `resolve_aliases` does.
+    #[test]
+    #[should_panic(expected = "Value alias loop detected")]
+    fn entry_answers_stop_at_an_alias_cycle() {
+        let mut func = Function::new();
+        let block = func.dfg.make_block();
+        func.layout.append_block(block);
+        let mut cur = FuncCursor::new(&mut func).at_bottom(block);
+        let a = cur.ins().iconst(I32, 1);
+        let b = cur.ins().iconst(I32, 2);
+        func.dfg.make_value_alias_for_serialization(b, a);
+        func.dfg.make_value_alias_for_serialization(a, b);
+        EntryAnswers::default().resolve(&func, a);
     }
 }
