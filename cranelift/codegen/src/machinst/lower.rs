@@ -21,7 +21,7 @@ use crate::machinst::{
     TryCallInfo, VCode, VCodeBuilder, VCodeConstant, VCodeConstantData, VCodeConstants, VCodeInst,
     ValueRegs, Writable, writable_value_regs,
 };
-use crate::settings::Flags;
+use crate::settings::{Flags, RegallocAlgorithm};
 use crate::{CodegenError, CodegenResult, trace};
 use crate::{FxHashMap, FxHashSet};
 use alloc::vec::Vec;
@@ -827,6 +827,66 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         true
     }
 
+    fn bind_call_values(&mut self, inst: Inst, start: usize) {
+        // As with user stack maps, indices here are still in reverse order.
+        // Only a unique machine safepoint can stand for this CLIF call.
+        let Some((tag, values)) = self.f.dfg.call_value_requests.get(&inst) else {
+            return;
+        };
+        let mut sites = (start..self.vcode.vcode.num_insts())
+            .filter(|&i| self.vcode.vcode[InsnIndex::new(i)].is_safepoint());
+        let (Some(site), None) = (sites.next(), sites.next()) else {
+            return;
+        };
+        let values = values
+            .iter()
+            .map(|value| {
+                let Some(value) = value.expand() else {
+                    return Err(crate::CallValue::NotComputed);
+                };
+                if let ValueDef::Result(def, _) = self.f.dfg.value_def(value) {
+                    match self.f.dfg.insts[def] {
+                        InstructionData::UnaryImm {
+                            opcode: crate::ir::Opcode::Iconst,
+                            imm,
+                        } => {
+                            // A narrow immediate is kept zero-extended.
+                            // The mask makes the answer so whatever is
+                            // stored.
+                            let bits = self.f.dfg.value_type(value).bits();
+                            let mask = u64::MAX >> (64 - bits.min(64));
+                            return Err(crate::CallValue::Const(imm.bits() as u64 & mask));
+                        }
+                        InstructionData::UnaryIeee32 { imm, .. } => {
+                            return Err(crate::CallValue::Const(imm.bits().into()));
+                        }
+                        InstructionData::UnaryIeee64 { imm, .. } => {
+                            return Err(crate::CallValue::Const(imm.bits()));
+                        }
+                        _ => {}
+                    }
+                }
+                // Past here the answer depends on where the allocator
+                // says the value is, and on how the target lays out a
+                // frame. The single-pass allocator reports one span for
+                // a register, even on paths that never define it.
+                if !I::call_value_locations_verified() {
+                    return Err(crate::CallValue::Unverified);
+                }
+                if self.flags.regalloc_algorithm() == RegallocAlgorithm::SinglePass {
+                    return Err(crate::CallValue::Allocator);
+                }
+                match self.value_regs[value].only_reg() {
+                    Some(reg) => Ok(reg.into()),
+                    None => Err(crate::CallValue::NoRegister),
+                }
+            })
+            .collect();
+        self.vcode
+            .call_values
+            .push((BackwardsInsnIndex::new(site), *tag, values));
+    }
+
     fn lower_clif_block<B: LowerBackend<MInst = I>>(
         &mut self,
         backend: &B,
@@ -957,6 +1017,8 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             let start = self.vcode.vcode.num_insts();
             let loc = self.srcloc(inst);
             self.finish_ir_inst(loc);
+
+            self.bind_call_values(inst, start);
 
             // If the instruction had a user stack map, forward it from the CLIF
             // to the vcode.
@@ -1276,6 +1338,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
                     let branch_start = self.vcode.vcode.num_insts();
                     self.lower_clif_branch(backend, bindex, bb, branch, &targets)?;
                     self.finish_ir_inst(self.srcloc(branch));
+                    self.bind_call_values(branch, branch_start);
 
                     // Branch instructions like try_call can also be safepoints
                     // that need stack maps. Forward the stack map from the CLIF

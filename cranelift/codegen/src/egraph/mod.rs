@@ -1013,6 +1013,16 @@ impl<'a> EgraphPass<'a> {
                     new_value
                 });
 
+                // A value requested at this call follows its uses to the
+                // optimized value.
+                if let Some((_, values)) = cursor.func.dfg.call_value_requests.get_mut(&inst) {
+                    for value in values.iter_mut() {
+                        if let Some(requested) = value.expand() {
+                            *value = value_to_opt_value[requested].into();
+                        }
+                    }
+                }
+
                 // Build a context for optimization, with borrows of
                 // state. We can't invoke a method on `self` because
                 // we've borrowed `self.func` mutably (as

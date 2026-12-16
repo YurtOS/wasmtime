@@ -1526,6 +1526,10 @@ impl MachInst for Inst {
         }
     }
 
+    fn call_value_locations_verified() -> bool {
+        true
+    }
+
     fn function_alignment() -> FunctionAlignment {
         FunctionAlignment {
             minimum: 1,

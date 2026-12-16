@@ -151,6 +151,17 @@ pub struct DataFlowGraph {
     /// Saves Value labels.
     pub values_labels: Option<BTreeMap<Value, ValueLabelAssignments>>,
 
+    /// Values whose locations are requested at a call, with the tag of
+    /// the request. An entry is `None` once the optimizer has found that
+    /// the value is not computed before the call.
+    pub(crate) call_value_requests: BTreeMap<
+        Inst,
+        (
+            u32,
+            alloc::vec::Vec<crate::packed_option::PackedOption<Value>>,
+        ),
+    >,
+
     /// Constants used within the function.
     pub constants: ConstantPool,
 
@@ -184,6 +195,7 @@ impl DataFlowGraph {
             signatures: PrimaryMap::new(),
             ext_funcs: PrimaryMap::new(),
             values_labels: None,
+            call_value_requests: BTreeMap::new(),
             constants: ConstantPool::new(),
             immediates: PrimaryMap::new(),
             jump_tables: JumpTables::new(),
@@ -205,6 +217,7 @@ impl DataFlowGraph {
         self.signatures.clear();
         self.ext_funcs.clear();
         self.values_labels = None;
+        self.call_value_requests.clear();
         self.constants.clear();
         self.immediates.clear();
         self.jump_tables.clear();
@@ -501,6 +514,16 @@ impl DataFlowGraph {
 
         // - `signatures` and `ext_funcs` have no values.
 
+        for (_, values) in self.call_value_requests.values_mut() {
+            for value in values.iter_mut() {
+                if let Some(requested) = value.expand()
+                    && let ValueData::Alias { original, .. } = self.values[requested].into()
+                {
+                    *value = original.into();
+                }
+            }
+        }
+
         if let Some(values_labels) = &mut self.values_labels {
             // Debug info is best-effort. If any is attached to value aliases,
             // just discard it.
@@ -599,6 +622,26 @@ impl DataFlowGraph {
         }
 
         self.clear_results(dest_inst);
+    }
+
+    /// Request the locations of `values` while the callee of `call` runs.
+    ///
+    /// Each value must be defined where the call is. The request creates
+    /// no use: it changes neither the code generated nor which values are
+    /// computed, so a value that nothing else keeps until the call has no
+    /// location. The compiled buffer answers with one
+    /// [`crate::CallValues`] carrying `tag`, the return address of the
+    /// call and one [`crate::CallValue`] per value in this order. A call
+    /// that is removed, or that is not lowered to exactly one machine
+    /// call, gets no answer. A second request for a call replaces the
+    /// first. Make requests before optimization.
+    ///
+    /// # Panics
+    /// Panics unless `call` identifies a non-tail call in this graph.
+    pub fn request_call_values(&mut self, call: Inst, tag: u32, values: &[Value]) {
+        assert!(self.insts[call].opcode().is_safepoint());
+        let values = values.iter().map(|&value| value.into()).collect();
+        self.call_value_requests.insert(call, (tag, values));
     }
 
     /// Get the stack map entries associated with the given instruction.

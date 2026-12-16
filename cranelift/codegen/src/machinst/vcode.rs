@@ -18,11 +18,11 @@
 //! backend pipeline.
 
 use crate::CodegenError;
-use crate::FxHashMap;
 use crate::ir::{self, Constant, ConstantData, ValueLabel, types};
 use crate::ranges::Ranges;
 use crate::timing;
 use crate::trace;
+use crate::{FxHashMap, FxHashSet};
 use crate::{LabelValueLoc, ValueLocRange};
 use crate::{machinst::*, trace_log_enabled};
 use regalloc2::{
@@ -198,6 +198,13 @@ pub struct VCode<I: VCodeInst> {
     /// Constants.
     pub(crate) constants: VCodeConstants,
 
+    /// Debug-value labels that only ask the allocator where a requested
+    /// value's register is. They never identify a debugger range.
+    private_ids: FxHashSet<u32>,
+    /// Values requested at a machine safepoint, in lowering order, with the
+    /// tag of the request. A value is answered already or is the private
+    /// ID that asks the allocator about its register.
+    call_values: FxHashMap<BackwardsInsnIndex, (u32, Vec<Result<u32, crate::CallValue>>)>,
     /// Value labels for debuginfo attached to vregs.
     debug_value_labels: Vec<(VReg, InsnIndex, InsnIndex, u32)>,
 
@@ -258,6 +265,9 @@ pub struct VCodeBuilder<I: VCodeInst> {
     /// label, we keep disjoint ranges mapping to vregs. We'll flatten
     /// this into (vreg, range, label) tuples when done.
     debug_info: FxHashMap<ValueLabel, Vec<(InsnIndex, InsnIndex, VReg)>>,
+    /// Values requested at a machine safepoint with the tag of the
+    /// request: a register before resolving machine aliases, or the answer.
+    pub(super) call_values: Vec<(BackwardsInsnIndex, u32, Vec<Result<VReg, crate::CallValue>>)>,
 }
 
 /// Direction in which a VCodeBuilder builds VCode.
@@ -293,6 +303,7 @@ impl<I: VCodeInst> VCodeBuilder<I> {
             vcode,
             direction,
             debug_info: FxHashMap::default(),
+            call_values: Vec::new(),
         }
     }
 
@@ -503,6 +514,45 @@ impl<I: VCodeInst> VCodeBuilder<I> {
             }
         }
 
+        // Ask the allocator where the register of each value requested at
+        // a call is, with a private label over the whole function: it
+        // reports each live range of the register. One label serves every
+        // request for a register. Private labels take numbers the
+        // function's own labels do not use.
+        //
+        // Lowering can redirect an unused result (e.g. an overflow flag)
+        // to the invalid sentinel, which has no register to ask about.
+        let resolve = |reg| {
+            let reg = vregs.resolve_vreg_alias(reg);
+            (reg != VReg::invalid()).then_some(reg)
+        };
+        let mut by_reg = FxHashMap::default();
+        let mut free =
+            (0..u32::MAX).filter(|id| !self.debug_info.contains_key(&ValueLabel::from_u32(*id)));
+        for (site, tag, values) in take(&mut self.call_values) {
+            let values = values
+                .into_iter()
+                .map(|value| {
+                    let reg = resolve(value?).ok_or(crate::CallValue::NoRegister)?;
+                    Ok(match by_reg.entry(reg) {
+                        Entry::Occupied(e) => *e.get(),
+                        Entry::Vacant(e) => {
+                            let id = free.next().ok_or(crate::CallValue::NoRegister)?;
+                            self.vcode.private_ids.insert(id);
+                            self.vcode.debug_value_labels.push((
+                                reg,
+                                InsnIndex::new(0),
+                                InsnIndex::new(n_insts),
+                                id,
+                            ));
+                            *e.insert(id)
+                        }
+                    })
+                })
+                .collect();
+            self.vcode.call_values.insert(site, (tag, values));
+        }
+
         // Now sort debug value labels by VReg, as required
         // by regalloc2.
         self.vcode
@@ -649,6 +699,8 @@ impl<I: VCodeInst> VCode<I> {
             abi,
             emit_info,
             constants,
+            call_values: FxHashMap::default(),
+            private_ids: FxHashSet::default(),
             debug_value_labels: vec![],
             log2_min_function_alignment,
         }
@@ -788,6 +840,7 @@ impl<I: VCodeInst> VCode<I> {
         // Emit blocks.
         let mut cur_srcloc = None;
         let mut last_offset = None;
+        let mut value_calls = vec![];
         let mut inst_offsets = vec![];
         let mut state = I::State::new(&self.abi, core::mem::take(ctrl_plane));
 
@@ -1037,6 +1090,7 @@ impl<I: VCodeInst> VCode<I> {
 
                             log::trace!("emitting: {:?}", self.insts[iix.index()]);
 
+                            let call_count = buffer.call_sites.len();
                             // Emit the instruction!
                             emit_inst(
                                 &self.insts[iix.index()],
@@ -1044,6 +1098,18 @@ impl<I: VCodeInst> VCode<I> {
                                 &mut buffer,
                                 &mut state,
                             );
+
+                            // Values requested here are asked for across the
+                            // whole instruction, so the call need not end it:
+                            // a caller may restore its stack pointer after a
+                            // callee that pops its arguments.
+                            if let Some(site) = sole_item_after(&buffer.call_sites, call_count)
+                                && let Some((tag, values)) = self
+                                    .call_values
+                                    .get(&iix.to_backwards_insn_index(self.num_insts()))
+                            {
+                                value_calls.push((iix, site.ret_addr, *tag, values));
+                            }
 
                             // Place post-position tags at the instruction's
                             // end, before any island that follows it.
@@ -1169,6 +1235,10 @@ impl<I: VCodeInst> VCode<I> {
             }
         }
 
+        if !value_calls.is_empty() {
+            self.collect_call_values(value_calls, regalloc, &mut buffer);
+        }
+
         self.monotonize_inst_offsets(&mut inst_offsets[..], func_body_len);
         let value_labels_ranges =
             self.compute_value_labels_ranges(regalloc, &inst_offsets[..], func_body_len);
@@ -1183,6 +1253,61 @@ impl<I: VCodeInst> VCode<I> {
             disasm: if want_disasm { Some(disasm) } else { None },
             value_labels_ranges,
         })
+    }
+
+    fn collect_call_values(
+        &self,
+        calls: Vec<(
+            InsnIndex,
+            CodeOffset,
+            u32,
+            &Vec<Result<u32, crate::CallValue>>,
+        )>,
+        regalloc: &regalloc2::Output,
+        buffer: &mut MachBuffer<I>,
+    ) {
+        let ids = calls.iter().flat_map(|call| call.3.iter().flatten());
+        let mut ranges = CallValueRanges::new(ids.copied(), &regalloc.debug_locations);
+        for (inst, ret_addr, tag, values) in calls {
+            let values = values
+                .iter()
+                .map(|value| match *value {
+                    Ok(id) => {
+                        match ranges.held(id, inst, |reg| self.inst_clobbers(inst).contains(reg)) {
+                            Held::In(alloc) => self.call_value_location(alloc),
+                            Held::Clobbered => crate::CallValue::Clobbered,
+                            Held::Nowhere => crate::CallValue::NotLive,
+                        }
+                    }
+                    Err(answer) => answer,
+                })
+                .collect();
+            buffer.call_values.push(crate::CallValues {
+                tag,
+                ret_addr,
+                values,
+            });
+        }
+    }
+
+    fn call_value_location(&self, alloc: regalloc2::Allocation) -> crate::CallValue {
+        if let Some(reg) = alloc.as_reg() {
+            return crate::CallValue::Register {
+                class: reg.class() as u8,
+                hw_enc: reg.hw_enc() as u8,
+            };
+        }
+        // From high to low addresses a frame holds the saved frame
+        // pointer, the clobbered registers that are saved, and the fixed
+        // storage, in which spill slots are counted up from its low end.
+        // The frame pointer register holds the address of the saved one,
+        // wherever the prologue put the frame.
+        let layout = self.abi.frame_layout();
+        if layout.setup_area_size == 0 {
+            return crate::CallValue::Unverified;
+        }
+        let below_fp = i64::from(layout.clobber_size + layout.fixed_frame_storage_size);
+        crate::CallValue::Frame(layout.spillslot_offset(alloc.as_stack().unwrap()) - below_fp)
     }
 
     fn monotonize_inst_offsets(&self, inst_offsets: &mut [CodeOffset], func_body_len: u32) {
@@ -1238,7 +1363,7 @@ impl<I: VCodeInst> VCode<I> {
         }
 
         let mut value_labels_ranges: ValueLabelsRanges = HashMap::new();
-        for &(label, from, to, alloc) in &regalloc.debug_locations {
+        for &(label, from, to, alloc) in self.public_debug_locations(regalloc) {
             let label = ValueLabel::from_u32(label);
             let ranges = value_labels_ranges.entry(label).or_insert_with(|| vec![]);
             let prog_point_to_inst = |prog_point: ProgPoint| {
@@ -1316,13 +1441,25 @@ impl<I: VCodeInst> VCode<I> {
         value_labels_ranges
     }
 
+    /// The allocator's locations of the function's own value labels,
+    /// without the private labels that ask where a value is at a call.
+    fn public_debug_locations<'a>(
+        &'a self,
+        regalloc: &'a regalloc2::Output,
+    ) -> impl Iterator<Item = &'a (u32, ProgPoint, ProgPoint, regalloc2::Allocation)> + 'a {
+        regalloc
+            .debug_locations
+            .iter()
+            .filter(|(label, ..)| !self.private_ids.contains(label))
+    }
+
     fn log_value_labels_ranges(&self, regalloc: &regalloc2::Output, inst_offsets: &[CodeOffset]) {
         debug_assert!(trace_log_enabled!());
 
         // What debug labels do we have? Note we'll skip those that have not been
         // allocated any location at all. They will show up as numeric gaps in the table.
         let mut labels = vec![];
-        for &(label, _, _, _) in &regalloc.debug_locations {
+        for &(label, _, _, _) in self.public_debug_locations(regalloc) {
             if Some(&label) == labels.last() {
                 continue;
             }
@@ -1960,10 +2097,141 @@ impl VCodeConstantData {
     }
 }
 
+/// Where a requested value is while a call runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    /// In this place, from before the call to after it.
+    In(regalloc2::Allocation),
+    /// Only in a register that the call overwrites.
+    Clobbered,
+    /// In no one place across the call.
+    Nowhere,
+}
+
+/// One range of the allocator for a private ID.
+struct HeldRange {
+    from: ProgPoint,
+    to: ProgPoint,
+    /// The latest end of this range and of those that start before it.
+    latest_end: ProgPoint,
+    /// Its place in the allocator's order.
+    order: usize,
+    alloc: regalloc2::Allocation,
+}
+
+/// The allocator's ranges for the private IDs that calls ask about.
+struct CallValueRanges {
+    /// For each ID, its ranges by where they start.
+    ranges: FxHashMap<u32, Vec<HeldRange>>,
+    /// The answers given so far.
+    answers: FxHashMap<(u32, InsnIndex), Held>,
+    /// Ranges looked at and searches made so far.
+    steps: usize,
+}
+
+impl CallValueRanges {
+    fn new(
+        ids: impl Iterator<Item = u32>,
+        locations: &[(u32, ProgPoint, ProgPoint, regalloc2::Allocation)],
+    ) -> Self {
+        let mut ranges: FxHashMap<_, Vec<_>> = ids.map(|id| (id, vec![])).collect();
+        for (order, &(label, from, to, alloc)) in locations.iter().enumerate() {
+            if let Some(ranges) = ranges.get_mut(&label) {
+                ranges.push(HeldRange {
+                    from,
+                    to,
+                    latest_end: to,
+                    order,
+                    alloc,
+                });
+            }
+        }
+        for ranges in ranges.values_mut() {
+            ranges.sort_by_key(|range| (range.from, range.order));
+            let mut latest = None;
+            for range in ranges {
+                range.latest_end = latest.map_or(range.to, |latest| range.to.max(latest));
+                latest = Some(range.latest_end);
+            }
+        }
+        CallValueRanges {
+            ranges,
+            answers: FxHashMap::default(),
+            steps: 0,
+        }
+    }
+
+    /// Where `id` is across the call `inst`: the first place, in the
+    /// allocator's order, that holds it from before the call to after it
+    /// and that the call does not overwrite. `clobbers` says which
+    /// registers the call overwrites, the same each time for one call.
+    fn held(
+        &mut self,
+        id: u32,
+        inst: InsnIndex,
+        clobbers: impl Fn(regalloc2::PReg) -> bool,
+    ) -> Held {
+        if let Some(&held) = self.answers.get(&(id, inst)) {
+            return held;
+        }
+        let (before, after) = (ProgPoint::before(inst), ProgPoint::after(inst));
+        let ranges = &self.ranges[&id];
+        // Only a range that starts by the call can hold the value there,
+        // and going back from the last of those, none does once every
+        // earlier range has ended.
+        let started = ranges.partition_point(|range| range.from <= before);
+        self.steps += 1;
+        let mut first: Option<&HeldRange> = None;
+        let mut clobbered = false;
+        for range in ranges[..started].iter().rev() {
+            if range.latest_end <= after {
+                break;
+            }
+            self.steps += 1;
+            if range.to <= after {
+                continue;
+            }
+            if range.alloc.as_reg().is_some_and(&clobbers) {
+                clobbered = true;
+            } else if first.is_none_or(|first| range.order < first.order) {
+                first = Some(range);
+            }
+        }
+        let held = match first {
+            Some(range) => Held::In(range.alloc),
+            None if clobbered => Held::Clobbered,
+            None => Held::Nowhere,
+        };
+        self.answers.insert((id, inst), held);
+        held
+    }
+}
+
+/// The one item of `items` past the first `before`, if there is exactly
+/// one. A request for values at a call is answered only if the call's
+/// machine instruction added exactly one call site: a `stack_switch` on
+/// x64 adds none. No instruction adds two today, so that case is checked
+/// only by this function's test.
+fn sole_item_after<T>(items: &[T], before: usize) -> Option<&T> {
+    match items.get(before..) {
+        Some([item]) => Some(item),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
     use core::mem::size_of;
+
+    #[test]
+    fn only_a_sole_new_call_site_is_used() {
+        let sites = [10, 20, 30];
+        assert_eq!(sole_item_after(&sites, 3), None);
+        assert_eq!(sole_item_after(&sites, 2), Some(&30));
+        assert_eq!(sole_item_after(&sites, 1), None);
+        assert_eq!(sole_item_after(&sites, 4), None);
+    }
 
     #[test]
     fn size_of_constant_structs() {
@@ -1978,5 +2246,103 @@ mod test {
         // TODO The VCodeConstants structure's memory size could be further optimized.
         // With certain versions of Rust, each `HashMap` in `VCodeConstants` occupied at
         // least 48 bytes, making an empty `VCodeConstants` cost 120 bytes.
+    }
+
+    /// One value in a register from before each instruction to after
+    /// it, then in a stack slot until the next: as many ranges as calls.
+    /// Asking at every call, and many times at one, must not look
+    /// through all the ranges each time.
+    #[test]
+    fn call_value_ranges_are_not_searched_whole() {
+        const CALLS: usize = 1000;
+        let point = |i: usize| ProgPoint::before(InsnIndex::new(i));
+        let reg = regalloc2::Allocation::reg(regalloc2::PReg::new(3, RegClass::Int));
+        let slot = |i| regalloc2::Allocation::stack(regalloc2::SpillSlot::new(i));
+        let mut locations = Vec::new();
+        for i in 0..CALLS {
+            // Calls are the odd instructions.
+            let end = ProgPoint::after(InsnIndex::new(2 * i));
+            locations.push((7, point(2 * i), end, slot(i)));
+            locations.push((7, end, point(2 * i + 2), reg));
+        }
+        // Not in the allocator's order of program points.
+        locations.reverse();
+        let mut ranges = CallValueRanges::new([7, 8].into_iter(), &locations);
+        let mut clobbering = CallValueRanges::new([7].into_iter(), &locations);
+        for i in 0..CALLS {
+            let call = InsnIndex::new(2 * i + 1);
+            assert_eq!(ranges.held(7, call, |_| false), Held::In(reg));
+            assert_eq!(clobbering.held(7, call, |_| true), Held::Clobbered);
+            // The slot does not last past the instruction before.
+            assert_eq!(
+                ranges.held(7, InsnIndex::new(2 * i), |_| false),
+                Held::Nowhere
+            );
+            assert_eq!(ranges.held(8, call, |_| false), Held::Nowhere);
+        }
+        assert!(ranges.steps <= 16 * CALLS, "{}", ranges.steps);
+        assert!(clobbering.steps <= 4 * CALLS, "{}", clobbering.steps);
+
+        // The same question many times is answered once.
+        let before = ranges.steps;
+        for _ in 0..100_000 {
+            assert_eq!(ranges.held(7, InsnIndex::new(1), |_| false), Held::In(reg));
+        }
+        assert!(ranges.steps <= before + 4, "{}", ranges.steps - before);
+    }
+
+    /// Two places hold the value across the call: the first in the
+    /// allocator's order is reported, and a clobbered one is passed over.
+    #[test]
+    fn call_value_ranges_keep_the_allocators_order() {
+        let point = |i: usize| ProgPoint::before(InsnIndex::new(i));
+        let reg = |i| regalloc2::Allocation::reg(regalloc2::PReg::new(i, RegClass::Int));
+        let slot = regalloc2::Allocation::stack(regalloc2::SpillSlot::new(0));
+        let locations = [
+            (1, point(4), point(9), reg(5)),
+            (1, point(0), point(9), slot),
+            (1, point(2), point(9), reg(6)),
+            (1, point(6), point(7), reg(7)),
+        ];
+        let mut ranges = CallValueRanges::new([1].into_iter(), &locations);
+        let call = InsnIndex::new(5);
+        assert_eq!(ranges.held(1, call, |_| false), Held::In(reg(5)));
+        let mut ranges = CallValueRanges::new([1].into_iter(), &locations);
+        assert_eq!(ranges.held(1, call, |r| r.hw_enc() == 5), Held::In(slot));
+        let mut ranges = CallValueRanges::new([1].into_iter(), &locations);
+        assert_eq!(ranges.held(1, call, |r| r.hw_enc() != 9), Held::In(slot));
+        assert_eq!(ranges.held(1, InsnIndex::new(3), |_| true), Held::In(slot));
+        assert_eq!(ranges.held(1, InsnIndex::new(1), |_| false), Held::In(slot));
+        assert_eq!(ranges.held(1, InsnIndex::new(9), |_| false), Held::Nowhere);
+    }
+
+    /// A short range that starts later and ends before the call comes
+    /// first going back, and the search does not stop there: the long
+    /// range before it holds the value.
+    #[test]
+    fn call_value_ranges_look_behind_a_range_that_ended() {
+        let point = |i: usize| ProgPoint::before(InsnIndex::new(i));
+        let reg = regalloc2::Allocation::reg(regalloc2::PReg::new(5, RegClass::Int));
+        let slot = regalloc2::Allocation::stack(regalloc2::SpillSlot::new(0));
+        let locations = [(1, point(0), point(9), slot), (1, point(2), point(4), reg)];
+        let mut ranges = CallValueRanges::new([1].into_iter(), &locations);
+        assert_eq!(ranges.held(1, InsnIndex::new(5), |_| false), Held::In(slot));
+    }
+
+    /// A range does not include its end, so one that ends at the point
+    /// after the call does not hold the value across it. A longer range
+    /// that starts with it keeps the search going, and is in a register
+    /// the call overwrites.
+    #[test]
+    fn call_value_ranges_end_at_the_call() {
+        let point = |i: usize| ProgPoint::before(InsnIndex::new(i));
+        let reg = |i| regalloc2::Allocation::reg(regalloc2::PReg::new(i, RegClass::Int));
+        let call = InsnIndex::new(5);
+        let locations = [
+            (1, point(0), point(9), reg(6)),
+            (1, point(0), ProgPoint::after(call), reg(5)),
+        ];
+        let mut ranges = CallValueRanges::new([1].into_iter(), &locations);
+        assert_eq!(ranges.held(1, call, |r| r.hw_enc() == 6), Held::Clobbered);
     }
 }
