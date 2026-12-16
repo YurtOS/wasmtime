@@ -40,10 +40,10 @@ use wasmtime_environ::obj::{ELF_WASMTIME_EXCEPTIONS, ELF_WASMTIME_FRAMES};
 use wasmtime_environ::{
     Abi, AddressMapSection, BuiltinFunctionIndex, CacheStore, CompileError, CompiledFunctionBody,
     DefinedFuncIndex, FlagValue, FrameInstPos, FrameStackShape, FrameStateSlotBuilder,
-    FrameTableBuilder, FuncKey, FunctionBodyData, FunctionLoc, GetPtrSize, HostCall,
-    InliningCompiler, ModulePC, ModuleStartup, ModuleTranslation, ModuleTypesBuilder, PtrSize,
-    StackMapSection, StaticModuleIndex, TrapEncodingBuilder, TrapSentinel, TripleExt, Tunables,
-    WasmFuncType, WasmValType, prelude::*,
+    FrameTableBuilder, FuncKey, FunctionBodyData, FunctionCallSites, FunctionDeclined, FunctionLoc,
+    GetPtrSize, HostCall, Inlining, InliningCompiler, ModulePC, ModuleStartup, ModuleTranslation,
+    ModuleTypesBuilder, PtrSize, StackMapSection, StaticModuleIndex, TrapEncodingBuilder,
+    TrapSentinel, TripleExt, Tunables, WasmFuncType, WasmValType, prelude::*,
 };
 use wasmtime_unwinder::ExceptionTableBuilder;
 
@@ -62,6 +62,7 @@ struct CompilerContext {
     validator_allocations: FuncValidatorAllocations,
     debug_slot_descriptor: Option<FrameStateSlotBuilder>,
     abi: Option<Abi>,
+    call_sites: Option<crate::call_sites::Pending>,
 }
 
 impl Default for CompilerContext {
@@ -73,6 +74,7 @@ impl Default for CompilerContext {
             validator_allocations: Default::default(),
             debug_slot_descriptor: None,
             abi: None,
+            call_sites: None,
         }
     }
 }
@@ -86,6 +88,7 @@ pub struct Compiler {
     contexts: Mutex<Vec<Box<CompilerContext>>>,
     isa: OwnedTargetIsa,
     emit_debug_checks: bool,
+    call_sites: bool,
     linkopts: LinkOptions,
     cache_store: Option<Arc<dyn CacheStore>>,
     clif_dir: Option<path::PathBuf>,
@@ -126,6 +129,7 @@ impl Compiler {
         isa: OwnedTargetIsa,
         cache_store: Option<Arc<dyn CacheStore>>,
         emit_debug_checks: bool,
+        call_sites: bool,
         linkopts: LinkOptions,
         clif_dir: Option<path::PathBuf>,
         wmemcheck: bool,
@@ -136,6 +140,7 @@ impl Compiler {
             tunables,
             isa,
             emit_debug_checks,
+            call_sites,
             linkopts,
             cache_store,
             clif_dir,
@@ -584,6 +589,25 @@ impl wasmtime_environ::Compiler for Compiler {
                 func_env.stack_limit_at_function_entry = Some(stack_limit);
             }
         }
+        if self.call_sites
+            && let Some(sites) = &translation.call_sites
+            && sites.requests.contains_key(&func_index.as_u32())
+        {
+            if self.tunables.inlining == Inlining::No {
+                func_env.call_sites =
+                    crate::call_sites::Tracker::new(&translation.call_sites, func_index.as_u32());
+            } else {
+                // Calls are not followed into the functions they are
+                // inlined into.
+                sites.answers.lock().unwrap().insert(
+                    func_index.as_u32(),
+                    FunctionCallSites {
+                        declined: Some(FunctionDeclined::Inlining),
+                        sites: Default::default(),
+                    },
+                );
+            }
+        }
         let mut validator =
             validator.into_validator(mem::take(&mut compiler.cx.validator_allocations));
         compiler.cx.func_translator.translate_body(
@@ -592,6 +616,7 @@ impl wasmtime_environ::Compiler for Compiler {
             &mut context.func,
             &mut func_env,
         )?;
+        compiler.cx.call_sites = func_env.call_sites_pending.take();
 
         let needs_gc_heap = func_env.needs_gc_heap();
 
@@ -1717,6 +1742,10 @@ impl FunctionCompiler<'_> {
         }
 
         let compiled_code = compilation_result?;
+
+        if let Some(sites) = self.cx.call_sites.take() {
+            sites.complete(compiled_code.buffer.call_values());
+        }
 
         // Give wasm functions, user defined code, a "preferred" alignment
         // instead of the minimum alignment as this can help perf in niche

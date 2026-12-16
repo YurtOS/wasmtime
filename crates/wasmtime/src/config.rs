@@ -1592,6 +1592,36 @@ impl Config {
         self
     }
 
+    /// Let [`Engine::precompile_module_with_call_sites`] report where
+    /// values are held at calls. Disabled by default. Cranelift only.
+    /// Enabling it does not change the code that is emitted.
+    ///
+    /// [`Engine::precompile_module_with_call_sites`]: crate::Engine::precompile_module_with_call_sites
+    #[cfg(feature = "cranelift")]
+    pub fn yurt_call_sites(&mut self, enable: bool) -> &mut Self {
+        // Off is the absence of the setting, which other compilers do not
+        // know.
+        let settings = &mut self.compiler_config_mut().settings;
+        if enable {
+            settings.insert(
+                "yurt_call_sites".to_string(),
+                ("true".to_string(), UserSpecified::Yes),
+            );
+        } else {
+            settings.remove("yurt_call_sites");
+        }
+        self
+    }
+
+    #[cfg(feature = "cranelift")]
+    pub(crate) fn yurt_call_sites_enabled(&self) -> bool {
+        self.compiler_config.as_ref().is_some_and(|c| {
+            c.settings
+                .get("yurt_call_sites")
+                .is_some_and(|(value, _)| value == "true")
+        })
+    }
+
     /// Configures whether extra debug checks are inserted into
     /// Wasmtime-generated code by Cranelift.
     ///

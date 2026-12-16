@@ -500,6 +500,17 @@ mod engine;
 mod profiling_agent;
 
 pub use crate::config::*;
+
+/// Where values are held at calls: the requests and answers of
+/// [`Engine::precompile_module_with_call_sites`].
+#[cfg(feature = "cranelift")]
+pub mod call_sites {
+    pub use wasmtime_environ::{
+        CallSite, CallSiteAnswers, CallSiteRequests, FunctionCallSites, FunctionDeclined, Missing,
+        Place, Saved, SavedType, SavedValue, SiteDeclined,
+    };
+}
+
 pub use crate::engine::*;
 
 #[cfg(feature = "std")]

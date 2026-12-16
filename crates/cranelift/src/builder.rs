@@ -19,6 +19,7 @@ struct Builder {
     tunables: Option<Tunables>,
     inner: IsaBuilder<CodegenResult<OwnedTargetIsa>>,
     emit_debug_checks: bool,
+    call_sites: bool,
     linkopts: LinkOptions,
     cache_store: Option<Arc<dyn CacheStore>>,
     clif_dir: Option<path::PathBuf>,
@@ -47,6 +48,7 @@ pub fn builder(triple: Option<Triple>) -> Result<Box<dyn CompilerBuilder>> {
         clif_dir: None,
         wmemcheck: false,
         emit_debug_checks: false,
+        call_sites: false,
     };
 
     builder.set("enable_verifier", "false").unwrap();
@@ -93,6 +95,7 @@ impl CompilerBuilder for Builder {
             "wasmtime_inlining_sum_size_threshold" => {
                 self.tunables.as_mut().unwrap().inlining_sum_size_threshold = value.parse()?;
             }
+            "yurt_call_sites" => self.call_sites = value.parse()?,
             "wasmtime_debug_checks" => {
                 self.emit_debug_checks = true;
             }
@@ -136,6 +139,7 @@ impl CompilerBuilder for Builder {
             isa,
             self.cache_store.clone(),
             self.emit_debug_checks,
+            self.call_sites,
             self.linkopts.clone(),
             self.clif_dir.clone(),
             self.wmemcheck,

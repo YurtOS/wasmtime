@@ -40,6 +40,7 @@ pub use compiled_function::*;
 mod alias_region;
 mod bounds_checks;
 mod builder;
+mod call_sites;
 mod compiler;
 mod component_sync_call;
 mod debug;
