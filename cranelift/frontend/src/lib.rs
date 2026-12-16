@@ -170,7 +170,7 @@ use hashbrown::{HashMap, HashSet};
 #[cfg(feature = "std")]
 use std::collections::{HashMap, HashSet};
 
-pub use crate::frontend::{FuncInstBuilder, FunctionBuilder, FunctionBuilderContext};
+pub use crate::frontend::{FuncInstBuilder, FunctionBuilder, FunctionBuilderContext, VarEntries};
 pub use crate::switch::Switch;
 pub use crate::variable::Variable;
 
