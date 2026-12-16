@@ -415,6 +415,8 @@ pub struct MachBufferInner {
     pub(crate) relocs: SmallVec<[MachReloc; 16]>,
     /// Any exception-handler records referred to at call sites.
     pub(crate) exception_handlers: SmallVec<[MachExceptionHandler; 16]>,
+    /// Answers to the requests for values at calls.
+    pub(crate) call_values: Vec<crate::CallValues>,
     /// Any call site records referring to this code.
     pub(crate) call_sites: SmallVec<[MachCallSite; 16]>,
     /// Any patchable call site locations.
@@ -559,6 +561,7 @@ impl<I: VCodeInst> MachBuffer<I> {
             traps: SmallVec::new(),
             relocs: SmallVec::new(),
             exception_handlers: SmallVec::new(),
+            call_values: Vec::new(),
             call_sites: SmallVec::new(),
             patchable_call_sites: SmallVec::new(),
             debug_tags: vec![],
@@ -2035,6 +2038,13 @@ impl MachBufferFinalized {
                 exception_handlers: &self.exception_handlers[handler_range],
             }
         })
+    }
+
+    /// The answers to [`crate::ir::DataFlowGraph::request_call_values`],
+    /// one per requested call that was emitted as one machine call. They
+    /// describe the state while the callee runs, not after it returns.
+    pub fn call_values(&self) -> &[crate::CallValues] {
+        &self.call_values
     }
 
     /// Get the frame layout, if known.

@@ -7,7 +7,7 @@ use crate::ctxhash::NullCtx;
 use crate::dominator_tree::DominatorTree;
 use crate::hash_map::Entry as HashEntry;
 use crate::inst_predicates::is_pure_for_egraph;
-use crate::ir::{Block, Function, Inst, Value, ValueDef};
+use crate::ir::{Block, Function, Inst, Opcode, Value, ValueDef};
 use crate::loop_analysis::{Loop, LoopAnalysis};
 use crate::scoped_hash_map::ScopedHashMap;
 use crate::trace;
@@ -864,6 +864,54 @@ impl<'a> Elaborator<'a> {
             self.func
                 .dfg
                 .overwrite_inst_values(inst, elab_values.drain(..));
+
+            // A value requested at this call is where its best form is, if
+            // that is computed before the call on this path. Requests are
+            // not uses: nothing is computed for them.
+            if let Some((tag, mut values)) = self.func.dfg.call_value_requests.remove(&inst) {
+                for value in values.iter_mut() {
+                    let Some(requested) = value.expand() else {
+                        continue;
+                    };
+                    // A value in no use has no best form and no entry
+                    // among the elaborated values; it stands for itself.
+                    let best = match self.value_to_best_value[requested] {
+                        BestEntry(_, best) if best.is_reserved_value() => requested,
+                        BestEntry(_, best) => best,
+                    };
+                    *value = match self.value_to_elaborated_value.get(&NullCtx, &best) {
+                        Some(elaborated) => elaborated.value.into(),
+                        // A parameter or a constant needs no computing,
+                        // and an instruction with an effect stayed where
+                        // it was and ran before the call: its result
+                        // reached the request, so it dominates the call.
+                        // A pure instruction in the layout was placed on
+                        // some other path.
+                        None => match self.func.dfg.value_def(best) {
+                            ValueDef::Param(..) => best.into(),
+                            ValueDef::Result(def, _)
+                                if self.func.layout.inst_block(def).is_some()
+                                    && !is_pure_for_egraph(self.func, def) =>
+                            {
+                                best.into()
+                            }
+                            ValueDef::Result(def, _)
+                                if matches!(
+                                    self.func.dfg.insts[def].opcode(),
+                                    Opcode::Iconst | Opcode::F32const | Opcode::F64const
+                                ) =>
+                            {
+                                best.into()
+                            }
+                            _ => None.into(),
+                        },
+                    };
+                }
+                self.func
+                    .dfg
+                    .call_value_requests
+                    .insert(inst, (tag, values));
+            }
 
             // We need to put the results of this instruction in the
             // map now.

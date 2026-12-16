@@ -409,6 +409,13 @@ pub trait MachInst: Clone + Debug {
     /// Is this a safepoint?
     fn is_safepoint(&self) -> bool;
 
+    /// Whether the registers and frame offsets reported for
+    /// [`crate::ir::DataFlowGraph::request_call_values`] have been checked
+    /// against running code on this target.
+    fn call_value_locations_verified() -> bool {
+        false
+    }
+
     /// Generate an instruction that must appear at the beginning of a basic
     /// block, if any. Note that the return value must not be subject to
     /// register allocation.

@@ -32,7 +32,9 @@ pub type FxHashMap<K, V> = HashMap<K, V, rustc_hash::FxBuildHasher>;
 pub type FxHashSet<V> = HashSet<V, rustc_hash::FxBuildHasher>;
 
 pub use crate::context::Context;
-pub use crate::value_label::{LabelValueLoc, ValueLabelsRanges, ValueLocRange};
+pub use crate::value_label::{
+    CallValue, CallValues, LabelValueLoc, ValueLabelsRanges, ValueLocRange,
+};
 pub use crate::verifier::verify_function;
 pub use crate::write::write_function;
 
