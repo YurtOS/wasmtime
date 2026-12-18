@@ -1,0 +1,354 @@
+test optimize precise-output
+set opt_level=speed
+target x86_64
+
+;; Branches and selects whose condition is known are folded before the
+;; egraph pass, so that constant-phi removal sees only the edges that
+;; remain. The merge block then loses its parameter.
+
+;; The dead edge passes a different value: once it is gone, `block2`'s
+;; parameter is always `v0`.
+function %brif_const_zero(i32) -> i32 {
+block0(v0: i32):
+    v1 = iconst.i32 0
+    brif v1, block1, block2(v0)
+
+block1:
+    v2 = iconst.i32 7
+    jump block2(v2)
+
+block2(v3: i32):
+    return v3
+}
+
+; function %brif_const_zero(i32) -> i32 fast {
+; block0(v0: i32):
+;     jump block2
+;
+; block2:
+;     return v0
+; }
+
+;; The condition is computed from constants.
+function %brif_icmp_const(i32) -> i32 {
+block0(v0: i32):
+    v1 = iconst.i32 3
+    v2 = iconst.i32 3
+    v3 = icmp eq v1, v2
+    v4 = uextend.i32 v3
+    brif v4, block2(v0), block1
+
+block1:
+    v5 = iconst.i32 7
+    jump block2(v5)
+
+block2(v6: i32):
+    return v6
+}
+
+; function %brif_icmp_const(i32) -> i32 fast {
+; block0(v0: i32):
+;     jump block2
+;
+; block2:
+;     return v0
+; }
+
+;; A value with a bit set is non-zero, whatever the other operand is.
+function %brif_bor_nonzero(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = iconst.i32 1
+    v3 = bor v1, v2
+    brif v3, block2(v0), block1
+
+block1:
+    v4 = iconst.i32 7
+    jump block2(v4)
+
+block2(v5: i32):
+    return v5
+}
+
+; function %brif_bor_nonzero(i32, i32) -> i32 fast {
+; block0(v0: i32, v1: i32):
+;     jump block2
+;
+; block2:
+;     return v0
+; }
+
+;; A value with a bit set compares unequal to zero.
+function %brif_icmp_nonzero(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = iconst.i32 1
+    v3 = bor v1, v2
+    v4 = iconst.i32 0
+    v5 = icmp eq v3, v4
+    brif v5, block1, block2(v0)
+
+block1:
+    v6 = iconst.i32 7
+    jump block2(v6)
+
+block2(v7: i32):
+    return v7
+}
+
+; function %brif_icmp_nonzero(i32, i32) -> i32 fast {
+; block0(v0: i32, v1: i32):
+;     jump block2
+;
+; block2:
+;     return v0
+; }
+
+;; `band` with zero is zero, whatever the other operand is.
+function %brif_band_zero(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = iconst.i32 0
+    v3 = band v1, v2
+    brif v3, block1, block2(v0)
+
+block1:
+    v4 = iconst.i32 7
+    jump block2(v4)
+
+block2(v5: i32):
+    return v5
+}
+
+; function %brif_band_zero(i32, i32) -> i32 fast {
+; block0(v0: i32, v1: i32):
+;     jump block2
+;
+; block2:
+;     return v0
+; }
+
+;; Nothing is known about the condition: the branch and the parameter stay.
+function %brif_unknown(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = iconst.i32 1
+    v3 = bxor v1, v2
+    brif v3, block1, block2(v0)
+
+block1:
+    v4 = iconst.i32 7
+    jump block2(v4)
+
+block2(v5: i32):
+    return v5
+}
+
+; function %brif_unknown(i32, i32) -> i32 fast {
+; block0(v0: i32, v1: i32):
+;     v2 = iconst.i32 1
+;     v3 = bxor v1, v2  ; v2 = 1
+;     brif v3, block1, block2(v0)
+;
+; block1:
+;     v4 = iconst.i32 7
+;     jump block2(v4)  ; v4 = 7
+;
+; block2(v5: i32):
+;     return v5
+; }
+
+;; A `select` on a known condition is replaced by the operand it picks, so
+;; both edges into `block3` carry `v0`.
+function %select_const(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v2 = iconst.i8 0
+    v3 = select v2, v1, v0
+    brif v1, block1, block2
+
+block1:
+    jump block3(v0)
+
+block2:
+    jump block3(v3)
+
+block3(v4: i32):
+    return v4
+}
+
+; function %select_const(i32, i32) -> i32 fast {
+; block0(v0: i32, v1: i32):
+;     brif v1, block1, block2
+;
+; block1:
+;     jump block3
+;
+; block2:
+;     jump block3
+;
+; block3:
+;     return v0
+; }
+
+;; A known `select` of vectors is folded too: only the condition is
+;; evaluated.
+function %select_const_vector(i8x16, i8x16, i32) -> i8x16 {
+block0(v0: i8x16, v1: i8x16, v2: i32):
+    v3 = iconst.i32 1
+    v4 = select v3, v0, v1
+    brif v2, block1, block2
+
+block1:
+    jump block3(v0)
+
+block2:
+    jump block3(v4)
+
+block3(v5: i8x16):
+    return v5
+}
+
+; function %select_const_vector(i8x16, i8x16, i32) -> i8x16 fast {
+; block0(v0: i8x16, v1: i8x16, v2: i32):
+;     brif v2, block1, block2
+;
+; block1:
+;     jump block3
+;
+; block2:
+;     jump block3
+;
+; block3:
+;     return v0
+; }
+
+;; Narrow constants are compared signed after sign extension: -1 < 1.
+function %brif_slt_i8(i32) -> i32 {
+block0(v0: i32):
+    v1 = iconst.i8 -1
+    v2 = iconst.i8 1
+    v3 = icmp slt v1, v2
+    brif v3, block2(v0), block1
+
+block1:
+    v4 = iconst.i32 7
+    jump block2(v4)
+
+block2(v5: i32):
+    return v5
+}
+
+; function %brif_slt_i8(i32) -> i32 fast {
+; block0(v0: i32):
+;     jump block2
+;
+; block2:
+;     return v0
+; }
+
+;; ... and unsigned without it: 0xff > 1.
+function %brif_ult_i8(i32) -> i32 {
+block0(v0: i32):
+    v1 = iconst.i8 -1
+    v2 = iconst.i8 1
+    v3 = icmp ult v1, v2
+    brif v3, block1, block2(v0)
+
+block1:
+    v4 = iconst.i32 7
+    jump block2(v4)
+
+block2(v5: i32):
+    return v5
+}
+
+; function %brif_ult_i8(i32) -> i32 fast {
+; block0(v0: i32):
+;     jump block2
+;
+; block2:
+;     return v0
+; }
+
+;; `ireduce` keeps the low bits: 0x180 becomes the i8 -128.
+function %brif_slt_ireduce(i32) -> i32 {
+block0(v0: i32):
+    v1 = iconst.i32 0x180
+    v2 = ireduce.i8 v1
+    v3 = iconst.i8 0
+    v4 = icmp slt v2, v3
+    brif v4, block2(v0), block1
+
+block1:
+    v5 = iconst.i32 7
+    jump block2(v5)
+
+block2(v6: i32):
+    return v6
+}
+
+; function %brif_slt_ireduce(i32) -> i32 fast {
+; block0(v0: i32):
+;     jump block2
+;
+; block2:
+;     return v0
+; }
+
+;; 128-bit values are not evaluated: zero-extended to 128 bits, all-ones
+;; is positive, not -1. The pre-pass gives up and the egraph pass folds it.
+function %brif_slt_i128(i32) -> i32 {
+block0(v0: i32):
+    v1 = iconst.i64 -1
+    v2 = uextend.i128 v1
+    v3 = iconst.i64 0
+    v4 = uextend.i128 v3
+    v5 = icmp slt v2, v4
+    brif v5, block1, block2(v0)
+
+block1:
+    v6 = iconst.i32 7
+    jump block2(v6)
+
+block2(v7: i32):
+    return v7
+}
+
+; function %brif_slt_i128(i32) -> i32 fast {
+; block0(v0: i32):
+;     jump block2(v0)
+;
+; block2(v7: i32):
+;     return v7
+; }
+
+;; Folds chain: the first fold makes `block2`'s parameter the constant
+;; 0, which makes the second branch known, whose fold leaves `block4` with
+;; one value. This needs the fold to run to a fixed point.
+function %chained_folds(i32) -> i32 {
+block0(v0: i32):
+    v1 = iconst.i32 0
+    brif v1, block1, block2(v1)
+
+block1:
+    v2 = iconst.i32 1
+    jump block2(v2)
+
+block2(v3: i32):
+    brif v3, block3, block4(v0)
+
+block3:
+    v4 = iconst.i32 5
+    jump block4(v4)
+
+block4(v5: i32):
+    return v5
+}
+
+; function %chained_folds(i32) -> i32 fast {
+; block0(v0: i32):
+;     jump block2
+;
+; block2:
+;     jump block4
+;
+; block4:
+;     return v0
+; }
+

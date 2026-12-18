@@ -293,18 +293,18 @@
 ;; @004e                               store notrap aligned region13 v96, v36+64
 ;; @004e                               v97 = load.i64 notrap aligned region16 v38+24
 ;; @004e                               store notrap aligned region14 v97, v36+80
-;;                                     v178 = iconst.i32 0
-;;                                     v179 = iconst.i64 144
-;;                                     v180 = iadd.i64 v79, v179  ; v179 = 144
-;; @004e                               store notrap aligned region19 v178, v180  ; v178 = 0
-;; @004e                               store notrap aligned region18 v178, v180+4  ; v178 = 0
-;;                                     v181 = iconst.i64 0
-;; @004e                               store notrap aligned region19 v181, v180+8  ; v181 = 0
-;;                                     v182 = iconst.i64 168
-;;                                     v183 = iadd.i64 v79, v182  ; v182 = 168
-;; @004e                               store notrap aligned region19 v178, v183  ; v178 = 0
-;; @004e                               store notrap aligned region18 v178, v183+4  ; v178 = 0
-;; @004e                               store notrap aligned region19 v181, v183+8  ; v181 = 0
+;;                                     v173 = iconst.i32 0
+;;                                     v174 = iconst.i64 144
+;;                                     v175 = iadd.i64 v79, v174  ; v174 = 144
+;; @004e                               store notrap aligned region19 v173, v175  ; v173 = 0
+;; @004e                               store notrap aligned region18 v173, v175+4  ; v173 = 0
+;;                                     v176 = iconst.i64 0
+;; @004e                               store notrap aligned region19 v176, v175+8  ; v176 = 0
+;;                                     v177 = iconst.i64 168
+;;                                     v178 = iadd.i64 v79, v177  ; v177 = 168
+;; @004e                               store notrap aligned region19 v173, v178  ; v173 = 0
+;; @004e                               store notrap aligned region18 v173, v178+4  ; v173 = 0
+;; @004e                               store notrap aligned region19 v176, v178+8  ; v176 = 0
 ;; @004e                               try_call fn3(v0), sig3, block9, [ context v0 ]
 ;;
 ;;                                 block9:
@@ -335,14 +335,9 @@
 ;; @004e                               v129 = iconst.i64 168
 ;; @004e                               v130 = iadd.i64 v79, v129  ; v129 = 168
 ;; @004e                               v131 = load.i64 notrap aligned region19 v130+8
-;;                                     v175 = iconst.i32 0
-;; @004e                               store notrap aligned region19 v175, v130  ; v175 = 0
-;; @004e                               v124 = uextend.i128 v122
-;;                                     v176 = iconst.i64 64
-;;                                     v177 = ishl v124, v176  ; v176 = 64
-;; @004e                               v123 = uextend.i128 v79
-;; @004e                               v128 = bor v177, v123
-;; @004e                               jump block2(v128)
+;;                                     v172 = iconst.i32 0
+;; @004e                               store notrap aligned region19 v172, v130  ; v172 = 0
+;; @004e                               jump block2
 ;;
 ;;                                 block8:
 ;; @004e                               v121 = ireduce.i32 v76
@@ -367,13 +362,9 @@
 ;; @004e                               store notrap aligned region18 v170, v143+4  ; v170 = 0
 ;;                                     v171 = iconst.i64 0
 ;; @004e                               store notrap aligned region19 v171, v143+8  ; v171 = 0
-;;                                     v172 = uextend.i128 v171  ; v171 = 0
-;;                                     v173 = iconst.i64 64
-;;                                     v174 = ishl v172, v173  ; v173 = 64
-;; @0040                               v8 = bor v174, v172
-;; @0056                               jump block2(v8)
+;; @0056                               jump block2
 ;;
-;;                                 block2(v155: i128):
+;;                                 block2:
 ;; @0058                               jump block1
 ;;
 ;;                                 block1:
