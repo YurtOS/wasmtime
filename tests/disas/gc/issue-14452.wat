@@ -74,16 +74,16 @@
 ;;                                     v102 = iadd.i32 v5, v104  ; v104 = 32
 ;; @0043                               store notrap aligned region3 v102, v4
 ;;                                     v105 = iconst.i32 -1342177278
-;;                                     v106 = load.i64 notrap aligned readonly can_move region0 v0+8
-;;                                     v107 = load.i64 notrap aligned readonly can_move region7 v106+32
-;; @0043                               v29 = iadd v107, v12
+;; @0043                               v21 = load.i64 notrap aligned readonly can_move region0 v0+8
+;; @0043                               v22 = load.i64 notrap aligned readonly can_move region7 v21+32
+;; @0043                               v29 = iadd v22, v12
 ;; @0043                               store user2 region8 v105, v29  ; v105 = -1342177278
-;;                                     v108 = load.i64 notrap aligned readonly can_move region5 v0+40
-;;                                     v109 = load.i32 notrap aligned readonly can_move region6 v108
-;; @0043                               store user2 region9 v109, v29+4
-;;                                     v110 = iconst.i64 32
-;; @0043                               istore32 user2 region10 v110, v29+8  ; v110 = 32
-;; @0043                               jump block4(v5, v29)
+;;                                     v106 = load.i64 notrap aligned readonly can_move region5 v0+40
+;;                                     v107 = load.i32 notrap aligned readonly can_move region6 v106
+;; @0043                               store user2 region9 v107, v29+4
+;;                                     v108 = iconst.i64 32
+;; @0043                               istore32 user2 region10 v108, v29+8  ; v108 = 32
+;; @0043                               jump block4(v5)
 ;;
 ;;                                 block3 cold:
 ;; @0043                               v16 = iconst.i32 -1342177278
@@ -92,18 +92,14 @@
 ;; @0043                               v3 = iconst.i32 32
 ;; @0043                               v19 = iconst.i32 16
 ;; @0043                               v20 = call fn0(v0, v16, v18, v3, v19)  ; v16 = -1342177278, v3 = 32, v19 = 16
-;; @0043                               v21 = load.i64 notrap aligned readonly can_move region0 v0+8
-;; @0043                               v22 = load.i64 notrap aligned readonly can_move region7 v21+32
-;; @0043                               v23 = uextend.i64 v20
-;; @0043                               v24 = iadd v22, v23
-;; @0043                               jump block4(v20, v24)
+;; @0043                               jump block4(v20)
 ;;
-;;                                 block4(v33: i32, v34: i64):
+;;                                 block4(v33: i32):
 ;;                                     v87 = stack_addr.i64 ss0
 ;;                                     store notrap aligned region16 v33, v87
 ;; @004a                               jump block6
 ;;
-;;                                 block8(v35: i64):
+;;                                 block8:
 ;; @004a                               jump block5
 ;;
 ;;                                 block6:
@@ -119,7 +115,7 @@
 ;;
 ;;                                 block19(v84: i64):
 ;;                                     v86 = load.i32 notrap aligned region16 v87
-;;                                     jump block8(v84)
+;;                                     jump block8
 ;;
 ;;                                 block18:
 ;; @0063                               jump block7

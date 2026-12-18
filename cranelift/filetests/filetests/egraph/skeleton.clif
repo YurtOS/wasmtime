@@ -353,10 +353,10 @@ block1(v3: i32):
 
 ; function %brif_true_args(i32, i32) -> i32 fast {
 ; block0(v0: i32, v1: i32):
-;     jump block1(v0)
+;     jump block1
 ;
-; block1(v3: i32):
-;     return v3
+; block1:
+;     return v0
 ; }
 
 ;; When folding a brif-false into a jump, verify we use the else-branch's
@@ -371,10 +371,10 @@ block1(v3: i32):
 
 ; function %brif_false_args(i32, i32) -> i32 fast {
 ; block0(v0: i32, v1: i32):
-;     jump block1(v1)
+;     jump block1
 ;
-; block1(v3: i32):
-;     return v3
+; block1:
+;     return v1
 ; }
 
 ;; When folding a brif-true with multiple block args, verify we preserve
@@ -390,10 +390,10 @@ block1(v5: i32, v6: i32):
 
 ; function %brif_true_multiple_args(i32, i32, i32, i32) -> i32 fast {
 ; block0(v0: i32, v1: i32, v2: i32, v3: i32):
-;     jump block1(v0, v1)
+;     jump block1
 ;
-; block1(v5: i32, v6: i32):
-;     v7 = iadd v5, v6
+; block1:
+;     v7 = iadd.i32 v0, v1
 ;     return v7
 ; }
 
@@ -409,6 +409,94 @@ block1(v5: i32, v6: i32):
 }
 
 ; function %brif_false_multiple_args(i32, i32, i32, i32) -> i32 fast {
+; block0(v0: i32, v1: i32, v2: i32, v3: i32):
+;     jump block1
+;
+; block1:
+;     v7 = iadd.i32 v2, v3
+;     return v7
+; }
+
+;; As `%brif_true_args`, with a condition that is only known once the egraph has
+;; folded the `iadd`: Cranelift's earlier branch folding does not evaluate
+;; `iadd`, so the egraph's own `brif` rule does this fold.
+function %brif_true_args_egraph(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v20 = iconst.i32 1
+    v21 = iconst.i32 0
+    v22 = iadd v20, v21
+    brif v22, block1(v0), block1(v1)
+block1(v3: i32):
+    return v3
+}
+
+; function %brif_true_args_egraph(i32, i32) -> i32 fast {
+; block0(v0: i32, v1: i32):
+;     jump block1(v0)
+;
+; block1(v3: i32):
+;     return v3
+; }
+
+;; As `%brif_false_args`, with a condition that is only known once the egraph has
+;; folded the `iadd`: Cranelift's earlier branch folding does not evaluate
+;; `iadd`, so the egraph's own `brif` rule does this fold.
+function %brif_false_args_egraph(i32, i32) -> i32 {
+block0(v0: i32, v1: i32):
+    v20 = iconst.i32 0
+    v21 = iconst.i32 0
+    v22 = iadd v20, v21
+    brif v22, block1(v0), block1(v1)
+block1(v3: i32):
+    return v3
+}
+
+; function %brif_false_args_egraph(i32, i32) -> i32 fast {
+; block0(v0: i32, v1: i32):
+;     jump block1(v1)
+;
+; block1(v3: i32):
+;     return v3
+; }
+
+;; As `%brif_true_multiple_args`, with a condition that is only known once the egraph has
+;; folded the `iadd`: Cranelift's earlier branch folding does not evaluate
+;; `iadd`, so the egraph's own `brif` rule does this fold.
+function %brif_true_multiple_args_egraph(i32, i32, i32, i32) -> i32 {
+block0(v0: i32, v1: i32, v2: i32, v3: i32):
+    v20 = iconst.i32 1
+    v21 = iconst.i32 0
+    v22 = iadd v20, v21
+    brif v22, block1(v0, v1), block1(v2, v3)
+block1(v5: i32, v6: i32):
+    v7 = iadd v5, v6
+    return v7
+}
+
+; function %brif_true_multiple_args_egraph(i32, i32, i32, i32) -> i32 fast {
+; block0(v0: i32, v1: i32, v2: i32, v3: i32):
+;     jump block1(v0, v1)
+;
+; block1(v5: i32, v6: i32):
+;     v7 = iadd v5, v6
+;     return v7
+; }
+
+;; As `%brif_false_multiple_args`, with a condition that is only known once the egraph has
+;; folded the `iadd`: Cranelift's earlier branch folding does not evaluate
+;; `iadd`, so the egraph's own `brif` rule does this fold.
+function %brif_false_multiple_args_egraph(i32, i32, i32, i32) -> i32 {
+block0(v0: i32, v1: i32, v2: i32, v3: i32):
+    v20 = iconst.i32 0
+    v21 = iconst.i32 0
+    v22 = iadd v20, v21
+    brif v22, block1(v0, v1), block1(v2, v3)
+block1(v5: i32, v6: i32):
+    v7 = iadd v5, v6
+    return v7
+}
+
+; function %brif_false_multiple_args_egraph(i32, i32, i32, i32) -> i32 fast {
 ; block0(v0: i32, v1: i32, v2: i32, v3: i32):
 ;     jump block1(v2, v3)
 ;

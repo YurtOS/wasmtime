@@ -13,12 +13,14 @@ use crate::alias_analysis::AliasAnalysis;
 use crate::dominator_tree::DominatorTree;
 use crate::egraph::EgraphPass;
 use crate::flowgraph::ControlFlowGraph;
+use crate::fold_constant_branches::do_fold_constant_branches;
 use crate::inline::{Inline, do_inlining};
 use crate::ir::Function;
 use crate::isa::TargetIsa;
 use crate::loop_analysis::LoopAnalysis;
 use crate::machinst::{CompiledCode, CompiledCodeStencil};
 use crate::nan_canonicalization::do_nan_canonicalization;
+use crate::remove_block_params::do_remove_block_params;
 use crate::remove_constant_phis::do_remove_constant_phis;
 use crate::result::{CodegenResult, CompileResult};
 use crate::settings::{FlagsOrIsa, OptLevel};
@@ -189,6 +191,11 @@ impl Context {
         self.eliminate_unreachable_code(isa)?;
         self.remove_constant_phis(isa)?;
 
+        if opt_level != OptLevel::None {
+            self.fold_constant_branches(isa)?;
+            self.remove_block_params(isa)?;
+        }
+
         self.func.dfg.resolve_all_aliases();
 
         if opt_level != OptLevel::None {
@@ -286,6 +293,38 @@ impl Context {
         do_remove_constant_phis(&mut self.func, &mut self.domtree);
         self.verify_if(fisa)?;
         Ok(())
+    }
+
+    /// Fold branches and selects whose condition is known, then remove the
+    /// unreachable code and constant phis this exposes, until nothing more
+    /// folds.
+    ///
+    /// Each round recomputes the CFG and dominator tree, so a chain of N
+    /// folds that each wait for the previous round's constant phi costs
+    /// O(N²).
+    pub fn fold_constant_branches<'a, FOI: Into<FlagsOrIsa<'a>>>(
+        &mut self,
+        fisa: FOI,
+    ) -> CodegenResult<()> {
+        let fisa = fisa.into();
+        while do_fold_constant_branches(&mut self.func) {
+            // Both passes below run the verifier.
+            self.compute_cfg();
+            self.compute_domtree();
+            self.eliminate_unreachable_code(fisa)?;
+            self.remove_constant_phis(fisa)?;
+        }
+        Ok(())
+    }
+
+    /// Remove the parameters of blocks with a single incoming edge, and the
+    /// parameters that nothing reads.
+    pub fn remove_block_params<'a, FOI: Into<FlagsOrIsa<'a>>>(
+        &mut self,
+        fisa: FOI,
+    ) -> CodegenResult<()> {
+        do_remove_block_params(&mut self.func);
+        self.verify_if(fisa)
     }
 
     /// Perform NaN canonicalizing rewrites on the function.
