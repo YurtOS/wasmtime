@@ -248,7 +248,11 @@ pub struct ModuleTranslation<'data> {
 
     /// The type information of the current module made available at the end of the
     /// validation process.
-    types: Option<Types>,
+    pub(super) types: Option<Types>,
+
+    /// What each call of an Asyncified module saves, if
+    /// [`Tunables::yurt_copy_frames`] is enabled.
+    pub yurt_records: Option<super::YurtRecords>,
 
     /// Per-function [`BranchHintReader`]s from the `metadata.code.branch_hint`
     /// section, keyed by function index. Populated only when
@@ -340,6 +344,7 @@ impl<'data> ModuleTranslation<'data> {
             runtime_data: Default::default(),
             code_index: 0,
             types: None,
+            yurt_records: None,
             runtime_data_map: Default::default(),
             passive_elem_map: Default::default(),
             branch_hints: HashMap::default(),
@@ -454,6 +459,9 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
 
         for payload in parser.parse_all(data) {
             self.translate_payload(payload?)?;
+        }
+        if self.tunables.yurt_copy_frames {
+            self.result.yurt_records = super::yurt_records::read(&self.result)?;
         }
 
         Ok(self.result)

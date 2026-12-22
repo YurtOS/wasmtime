@@ -22,6 +22,7 @@ mod module_environ;
 mod module_types;
 mod stack_maps;
 mod trap_encoding;
+mod yurt_records;
 
 pub use self::address_map::*;
 pub use self::frame_table::*;
@@ -30,6 +31,7 @@ pub use self::module_environ::*;
 pub use self::module_types::*;
 pub use self::stack_maps::*;
 pub use self::trap_encoding::*;
+pub use self::yurt_records::*;
 
 /// An error while compiling WebAssembly to machine code.
 #[derive(Debug)]

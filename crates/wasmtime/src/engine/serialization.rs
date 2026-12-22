@@ -316,6 +316,7 @@ impl Metadata<'_> {
             concurrency_support,
             recording,
             asan_stack_switching,
+            yurt_copy_frames,
 
             // This doesn't affect compilation, it's just a runtime setting.
             memory_reservation_for_growth: _,
@@ -428,6 +429,11 @@ impl Metadata<'_> {
             asan_stack_switching,
             other.asan_stack_switching,
             "AddressSanitizer stack-switching support",
+        )?;
+        Self::check_bool(
+            yurt_copy_frames,
+            other.yurt_copy_frames,
+            "copying of suspended frames",
         )?;
         Self::check_inlining(inlining, other.inlining)?;
         Self::check_int(

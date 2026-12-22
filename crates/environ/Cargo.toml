@@ -41,6 +41,7 @@ wasmtime-core = { workspace = true, features = ['serde'] }
 semver = { workspace = true, optional = true, features = ['serde'] }
 smallvec = { workspace = true, features = ['serde'] }
 sha2 = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }
 
 [dev-dependencies]
 clap = { workspace = true, features = ['default'] }
@@ -54,6 +55,7 @@ object = { workspace = true, features = ['unaligned'] }
 arbtest = { workspace = true }
 arbitrary = { workspace = true, features = ["derive"] }
 mutatis = { workspace = true }
+zstd = { version = "0.14.0", default-features = false }
 
 [[example]]
 name = "factc"
@@ -82,6 +84,7 @@ compile = [
   'std',
   "dep:wasm-encoder",
   "dep:wasmprinter",
+  "dep:ruzstd",
 ]
 stack-switching = []
 threads = ['std']
