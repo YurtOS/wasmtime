@@ -1973,6 +1973,11 @@ impl MachBufferFinalized {
         &self.suspend_sites
     }
 
+    /// Frees what [`suspend_sites`](Self::suspend_sites) returns.
+    pub fn clear_suspend_sites(&mut self) {
+        self.suspend_sites = Vec::new();
+    }
+
     /// The callee-saved registers this function saves, each with the offset
     /// of its copy from the frame pointer. Of a float register that is the
     /// low 8 bytes on AArch64 and all 16 on x86-64.

@@ -26,7 +26,7 @@ use crate::Engine;
 use crate::hash_map::HashMap;
 use crate::hash_set::HashSet;
 use crate::prelude::*;
-use std::{any::Any, borrow::Cow, mem, ops::Range};
+use std::{any::Any, borrow::Cow, iter, mem, ops::Range};
 use wasmtime_environ::{
     Abi, CallSite, CompiledFunctionBody, CompiledFunctionsTable, CompiledFunctionsTableBuilder,
     CompiledModuleInfo, Compiler, DefinedFuncIndex, FilePos, FinishedObject, FuncKey,
@@ -272,10 +272,12 @@ struct CompileOutput<'a> {
     function: CompiledFunctionBody,
     start_srcloc: FilePos,
 
-    // Only present when `self.key` is a `FuncKey::DefinedWasmFunction(..)`.
+    // Only present when `self.key` is a `FuncKey::DefinedWasmFunction(..)` or
+    // a `FuncKey::YurtStockFunction(..)`.
     translation: Option<&'a ModuleTranslation<'a>>,
 
-    // Only present when `self.key` is a `FuncKey::DefinedWasmFunction(..)`.
+    // Only present when `self.key` is a `FuncKey::DefinedWasmFunction(..)` or
+    // a `FuncKey::YurtStockFunction(..)`.
     func_body: Option<wasmparser::FunctionBody<'a>>,
 }
 
@@ -487,53 +489,66 @@ impl<'a> CompileInputs<'a> {
     ) {
         for (module, translation, functions) in translations {
             for (def_func_index, func_body_data) in functions {
-                self.push_input(move |compiler| {
-                    let key = FuncKey::DefinedWasmFunction(module, def_func_index);
-                    let func_index = translation.module.func_index(def_func_index);
-                    let symbol = match translation
-                        .debuginfo
-                        .name_section
-                        .func_names
-                        .get(&func_index)
-                    {
-                        Some(name) => format!(
-                            "wasm[{}]::function[{}]::{}",
-                            module.as_u32(),
-                            func_index.as_u32(),
-                            Self::clean_symbol(&name)
-                        ),
-                        None => format!(
-                            "wasm[{}]::function[{}]",
-                            module.as_u32(),
-                            func_index.as_u32()
-                        ),
-                    };
-                    let func_body = func_body_data.body.clone();
-                    let data = func_body.get_binary_reader();
-                    let offset = data.original_position();
-                    let start_srcloc = FilePos::new(u32::try_from(offset).unwrap());
-                    let function = compiler
-                        .compile_function(
-                            translation,
-                            key,
-                            func_body_data,
-                            types,
-                            component,
-                            &symbol,
-                        )
-                        .with_context(|| format!("failed to compile: {symbol}"))?;
-
-                    Ok(CompileOutput {
-                        key,
-                        symbol,
-                        function,
-                        start_srcloc,
-                        translation: Some(translation),
-                        func_body: Some(func_body),
-                    })
-                });
-
                 let func_index = translation.module.func_index(def_func_index);
+                let stock = translation.has_yurt_stock_form(func_index).then(|| {
+                    let key = FuncKey::YurtStockFunction(module, def_func_index);
+                    (key, func_body_data.clone())
+                });
+                let fast = FuncKey::DefinedWasmFunction(module, def_func_index);
+                for (key, func_body_data) in iter::once((fast, func_body_data)).chain(stock) {
+                    self.push_input(move |compiler| {
+                        let mut symbol = match translation
+                            .debuginfo
+                            .name_section
+                            .func_names
+                            .get(&func_index)
+                        {
+                            Some(name) => format!(
+                                "wasm[{}]::function[{}]::{}",
+                                module.as_u32(),
+                                func_index.as_u32(),
+                                Self::clean_symbol(&name)
+                            ),
+                            None => format!(
+                                "wasm[{}]::function[{}]",
+                                module.as_u32(),
+                                func_index.as_u32()
+                            ),
+                        };
+                        if key != fast {
+                            symbol.push_str("::yurt_stock");
+                        }
+                        let func_body = func_body_data.body.clone();
+                        let data = func_body.get_binary_reader();
+                        let offset = data.original_position();
+                        // For the other form, look at that of the fast one.
+                        let start_srcloc = if key == fast {
+                            FilePos::new(u32::try_from(offset).unwrap())
+                        } else {
+                            FilePos::default()
+                        };
+                        let function = compiler
+                            .compile_function(
+                                translation,
+                                key,
+                                func_body_data,
+                                types,
+                                component,
+                                &symbol,
+                            )
+                            .with_context(|| format!("failed to compile: {symbol}"))?;
+
+                        Ok(CompileOutput {
+                            key,
+                            symbol,
+                            function,
+                            start_srcloc,
+                            translation: Some(translation),
+                            func_body: Some(func_body),
+                        })
+                    });
+                }
+
                 if translation.module.functions[func_index].is_escaping() {
                     self.push_input(move |compiler| {
                         let key = FuncKey::ArrayToWasmTrampoline(module, def_func_index);
@@ -984,6 +999,9 @@ fn is_inlining_function(key: FuncKey) -> bool {
         // Wasm functions can both be inlined into other functions and
         // have other functions inlined into them.
         FuncKey::DefinedWasmFunction(..) => true,
+
+        // Only there when inlining is off.
+        FuncKey::YurtStockFunction(..) => false,
 
         // Intrinsics can be inlined into other functions.
         FuncKey::UnsafeIntrinsic(..) => true,

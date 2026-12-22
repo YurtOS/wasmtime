@@ -442,13 +442,10 @@ impl ModuleRegistry {
         pc: usize,
     ) -> Option<(FrameInfo, ModuleWithCode<'a>)> {
         let (code, text_offset) = self.loaded_code_by_pc(pc)?;
-        let module_index = match code
+        let (module_index, _) = code
             .index
             .func_by_text_offset(u32::try_from(text_offset).ok()?)?
-        {
-            FuncKey::DefinedWasmFunction(module, _) => module,
-            _ => return None,
-        };
+            .wasm_function()?;
         let module_id = (*code.modules.get(module_index)?)?;
         let module = self
             .modules
@@ -457,6 +454,23 @@ impl ModuleRegistry {
         let info = FrameInfo::new(module.clone(), text_offset)?;
         let module_with_code = ModuleWithCode::from_raw(module, &code.code);
         Some((info, module_with_code))
+    }
+
+    /// Returns the stock form of the function whose fast form starts at `pc`,
+    /// or `pc` if that is a trampoline to a host function. `None` for all else:
+    /// see `Config::yurt_copy_frames`.
+    pub fn yurt_stock_form(&self, pc: usize) -> Option<usize> {
+        let (code, text_offset) = self.loaded_code_by_pc(pc)?;
+        let key = code
+            .index
+            .func_by_text_offset(u32::try_from(text_offset).ok()?)?;
+        if let FuncKey::WasmToArrayTrampoline(_) = key {
+            return Some(pc);
+        }
+        let (module, function) = key.wasm_function()?;
+        let stock = FuncKey::YurtStockFunction(module, function);
+        let loc = code.index.func_loc(stock)?;
+        Some(pc - text_offset + loc.start as usize)
     }
 
     pub fn wasm_to_array_trampoline(

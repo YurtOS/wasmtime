@@ -1672,6 +1672,7 @@ impl ComponentCompiler for Compiler {
                             .store_context()
                             .load(cursor, vmctx)
                     },
+                    None,
                 )?);
             }
 
@@ -1752,6 +1753,7 @@ impl ComponentCompiler for Compiler {
                             .store_context()
                             .load(cursor, vmctx)
                     },
+                    None,
                 )?);
             }
 

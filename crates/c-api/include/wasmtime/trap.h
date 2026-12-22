@@ -162,6 +162,9 @@ enum wasmtime_trap_code_enum {
   /// More data was copied between the host and the guest, or between two
   /// guests, than the store's hostcall fuel allows.
   WASMTIME_TRAP_CODE_HOSTCALL_FUEL_EXHAUSTED = 55,
+  /// The guest rewinds into a function that no suspended guest can have been
+  /// in.
+  WASMTIME_TRAP_CODE_NO_STOCK_FORM = 56,
 };
 
 /**

@@ -75,6 +75,8 @@ pub struct CompiledFunction {
     /// differs from this function's own module if inlined from
     /// another), module-relative Wasm PC, offset range in buffer.
     pub breakpoint_patch_points: Vec<(StaticModuleIndex, ModulePC, Range<u32>)>,
+    /// What the `.wasmtime.yurt.suspend` section says about this function.
+    pub yurt_suspend: Option<wasmtime_environ::yurt_suspend::FunctionBuilder>,
 }
 
 impl CompiledFunction {
@@ -94,6 +96,7 @@ impl CompiledFunction {
             metadata: Default::default(),
             debug_slot_descriptor: None,
             breakpoint_patch_points: vec![],
+            yurt_suspend: None,
         };
         this.finalize_breakpoints();
 

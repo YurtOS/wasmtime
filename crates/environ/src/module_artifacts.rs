@@ -553,7 +553,8 @@ impl CompiledFunctionsTable {
             FuncKeyKind::ArrayToWasmTrampoline
             | FuncKeyKind::WasmToBuiltinTrampoline
             | FuncKeyKind::PatchableToBuiltinTrampoline
-            | FuncKeyKind::ModuleStartup => false,
+            | FuncKeyKind::ModuleStartup
+            | FuncKeyKind::YurtStockFunction => false,
 
             // `FactInlineIntrinsic` never names a compiled function, so it is
             // never classified here; group it with the other intrinsics.
@@ -564,7 +565,8 @@ impl CompiledFunctionsTable {
         }
     }
 
-    /// Whether the given function kind has source locations or not.
+    /// Whether the given function kind has source locations or not. Those of a
+    /// `YurtStockFunction` are those of its `DefinedWasmFunction`.
     fn has_src_locs(kind: FuncKeyKind) -> bool {
         match kind {
             FuncKeyKind::DefinedWasmFunction => true,
@@ -573,7 +575,8 @@ impl CompiledFunctionsTable {
             | FuncKeyKind::WasmToBuiltinTrampoline
             | FuncKeyKind::PatchableToBuiltinTrampoline
             | FuncKeyKind::PulleyHostCall
-            | FuncKeyKind::ModuleStartup => false,
+            | FuncKeyKind::ModuleStartup
+            | FuncKeyKind::YurtStockFunction => false,
             #[cfg(feature = "component-model")]
             FuncKeyKind::ComponentTrampoline
             | FuncKeyKind::ResourceDropTrampoline
@@ -812,9 +815,9 @@ mod tests {
             // Build up a random set of functions with random indices.
             for _ in 0..u.int_in_range(1..=200)? {
                 #[cfg(feature = "component-model")]
-                let choice = u.int_in_range(0..=6)?;
+                let choice = u.int_in_range(0..=7)?;
                 #[cfg(not(feature = "component-model"))]
-                let choice = u.int_in_range(0..=4)?;
+                let choice = u.int_in_range(0..=5)?;
 
                 let key = match choice {
                     0 => FuncKey::DefinedWasmFunction(idx(u, 10)?, idx(u, 200)?),
@@ -822,10 +825,11 @@ mod tests {
                     2 => FuncKey::WasmToArrayTrampoline(idx(u, 100)?),
                     3 => FuncKey::WasmToBuiltinTrampoline(u.arbitrary()?),
                     4 => FuncKey::PulleyHostCall(u.arbitrary()?),
+                    5 => FuncKey::YurtStockFunction(idx(u, 10)?, idx(u, 200)?),
                     #[cfg(feature = "component-model")]
-                    5 => FuncKey::ComponentTrampoline(u.arbitrary()?, idx(u, 50)?),
+                    6 => FuncKey::ComponentTrampoline(u.arbitrary()?, idx(u, 50)?),
                     #[cfg(feature = "component-model")]
-                    6 => FuncKey::ResourceDropTrampoline,
+                    7 => FuncKey::ResourceDropTrampoline,
                     _ => unreachable!(),
                 };
                 funcs.push(key);

@@ -219,6 +219,13 @@ define_tunables! {
 
         /// Whether Asyncified modules are compiled so that the frames of a
         /// suspended guest can be copied.
+        ///
+        /// Each function with a call that `YurtRecords` lists is compiled
+        /// twice. The first form is what everything refers to, and reads
+        /// Asyncify's state as 0. The second, the stock form, is the function
+        /// as it is in the module, and is there to rewind: only the
+        /// trampolines from the host and other stock forms call it, and only
+        /// while the state is not 0.
         pub yurt_copy_frames: bool,
     }
 

@@ -150,18 +150,14 @@ impl CompiledModule {
     pub fn func_by_text_offset(&self, text_offset: usize) -> Option<DefinedFuncIndex> {
         let text_offset = u32::try_from(text_offset).unwrap();
         let key = self.index.func_by_text_offset(text_offset)?;
-        match key {
-            FuncKey::DefinedWasmFunction(module, def_func_index) => {
-                // If this function is for `self` then pass it through,
-                // otherwise it's for some other module in this image so
-                // there's no `DefinedFuncIndex` for this offset.
-                if module == self.module_index() {
-                    Some(def_func_index)
-                } else {
-                    None
-                }
-            }
-            _ => None,
+        let (module, def_func_index) = key.wasm_function()?;
+        // If this function is for `self` then pass it through,
+        // otherwise it's for some other module in this image so
+        // there's no `DefinedFuncIndex` for this offset.
+        if module == self.module_index() {
+            Some(def_func_index)
+        } else {
+            None
         }
     }
 

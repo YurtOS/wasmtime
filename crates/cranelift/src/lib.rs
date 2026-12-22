@@ -46,6 +46,7 @@ mod debug;
 mod func_environ;
 mod translate;
 mod trap;
+mod yurt_suspend;
 
 use self::compiler::Compiler;
 

@@ -3,6 +3,7 @@ use crate::alias_region::AliasRegions;
 use crate::debug::DwarfSectionRelocTarget;
 use crate::func_environ::FuncEnvironment;
 use crate::translate::{FuncTranslator, VmctxLoadChain};
+use crate::yurt_suspend;
 use crate::{BuiltinFunctionSignatures, builder::LinkOptions, wasm_call_signature};
 use crate::{CompiledFunction, ModuleTextBuilder, array_call_signature};
 use cranelift_codegen::binemit::CodeOffset;
@@ -36,7 +37,9 @@ use std::path;
 use std::sync::{Arc, Mutex};
 use wasmparser::{FuncValidatorAllocations, FunctionBody};
 use wasmtime_environ::error::{Context as _, Result};
-use wasmtime_environ::obj::{ELF_WASMTIME_EXCEPTIONS, ELF_WASMTIME_FRAMES};
+use wasmtime_environ::obj::{
+    ELF_WASMTIME_EXCEPTIONS, ELF_WASMTIME_FRAMES, ELF_WASMTIME_YURT_SUSPEND,
+};
 use wasmtime_environ::{
     Abi, AddressMapSection, BuiltinFunctionIndex, CacheStore, CallSite, CompileError,
     CompiledFunctionBody, DefinedFuncIndex, FlagValue, FrameInstPos, FrameStackShape,
@@ -61,6 +64,9 @@ struct CompilerContext {
     incremental_cache_ctx: Option<IncrementalCacheContext>,
     validator_allocations: FuncValidatorAllocations,
     debug_slot_descriptor: Option<FrameStateSlotBuilder>,
+    /// The recorded calls, if the function has an entry in the suspend
+    /// section.
+    yurt_calls: Option<yurt_suspend::Calls>,
     abi: Option<Abi>,
 }
 
@@ -72,6 +78,7 @@ impl Default for CompilerContext {
             incremental_cache_ctx: None,
             validator_allocations: Default::default(),
             debug_slot_descriptor: None,
+            yurt_calls: None,
             abi: None,
         }
     }
@@ -235,7 +242,13 @@ impl Compiler {
         let mut alias_regions = AliasRegions::new(isa.pointer_bytes());
 
         let mut compiler = self.function_compiler();
-        let func = ir::Function::with_name_signature(key_to_name(key), wasm_call_sig);
+        let mut func = ir::Function::with_name_signature(key_to_name(key), wasm_call_sig);
+        if self.tunables.yurt_copy_frames {
+            // The values that suspended frames keep in registers are then in
+            // this frame, and not in one of the host.
+            func.save_preserved_registers = true;
+            compiler.cx.yurt_calls = Some(Default::default());
+        }
         let (mut builder, block0) = compiler.builder(func);
 
         let args = builder.func.dfg.block_params(block0).to_vec();
@@ -531,7 +544,7 @@ impl wasmtime_environ::Compiler for Compiler {
         let isa = &*self.isa;
         let module = &translation.module;
 
-        let (module_index, def_func_index) = key.unwrap_defined_wasm_function();
+        let (module_index, def_func_index) = key.wasm_function().unwrap();
         debug_assert_eq!(translation.module_index(), module_index);
 
         let func_index = module.func_index(def_func_index);
@@ -642,6 +655,8 @@ impl wasmtime_environ::Compiler for Compiler {
             compiler.cx.debug_slot_descriptor = Some(slot_builder);
         }
 
+        compiler.cx.yurt_calls = func_env.yurt_form.and_then(|form| form.finish());
+
         let timing = cranelift_codegen::timing::take_current();
         log::debug!("`{symbol}` translated to CLIF in {:?}", timing.total());
         log::trace!("`{symbol}` timing info\n{timing}");
@@ -684,6 +699,7 @@ impl wasmtime_environ::Compiler for Compiler {
                     |alias_regions, _pointer_type, cursor, vmctx| {
                         alias_regions.vmctx().store_context().load(cursor, vmctx)
                     },
+                    yurt_suspend::EntryState::new(self.isa(), translation, func_index),
                 )
             }
 
@@ -699,7 +715,7 @@ impl wasmtime_environ::Compiler for Compiler {
                 self.compile_wasm_to_array_trampoline(ty, key, symbol, TraceRecording::Disabled)
             }
 
-            FuncKey::DefinedWasmFunction(..) => {
+            FuncKey::DefinedWasmFunction(..) | FuncKey::YurtStockFunction(..) => {
                 panic!("use `compile_function` instead")
             }
 
@@ -741,6 +757,7 @@ impl wasmtime_environ::Compiler for Compiler {
                         |alias_regions, _pointer_type, cursor, vmctx| {
                             alias_regions.vmctx().store_context().load(cursor, vmctx)
                         },
+                        None,
                     ),
                     // Delegate to a helper to finish compiling this.
                     Abi::Wasm => self.compile_module_startup(translation, types, key, ty),
@@ -766,6 +783,7 @@ impl wasmtime_environ::Compiler for Compiler {
         let mut stack_maps = StackMapSection::default();
         let mut exception_tables = ExceptionTableBuilder::default();
         let mut frame_tables = FrameTableBuilder::default();
+        let mut yurt_suspend = wasmtime_environ::yurt_suspend::TableBuilder::default();
 
         let funcs = funcs
             .iter()
@@ -836,6 +854,10 @@ impl wasmtime_environ::Compiler for Compiler {
                 range.clone(),
                 func.buffer.call_sites(),
             )?;
+            if let Some(function) = &func.yurt_suspend {
+                let range = u32::try_from(range.start)?..u32::try_from(range.end)?;
+                yurt_suspend.push(range, function)?;
+            }
             if self.tunables.debug_guest {
                 frame_tables.add_func_start(u32::try_from(range.start).unwrap());
             }
@@ -914,6 +936,17 @@ impl wasmtime_environ::Compiler for Compiler {
         exception_tables.serialize(|bytes| {
             obj.append_section_data(exception_section, bytes, 1);
         });
+
+        if self.tunables.yurt_copy_frames {
+            let section = obj.add_section(
+                obj.segment_name(StandardSegment::Data).to_vec(),
+                ELF_WASMTIME_YURT_SUSPEND.as_bytes().to_vec(),
+                SectionKind::ReadOnlyData,
+            );
+            yurt_suspend.serialize(|bytes| {
+                obj.append_section_data(section, bytes, 1);
+            });
+        }
 
         if self.tunables.debug_guest {
             let frame_table_section = obj.add_section(
@@ -1675,6 +1708,7 @@ impl Compiler {
             &mut FuncCursor<'_>,
             ir::Value,
         ) -> ir::Value,
+        yurt_state: Option<yurt_suspend::EntryState>,
     ) -> Result<CompiledFunctionBody, CompileError> {
         log::trace!("compiling array-to-wasm trampoline: {trampoline_key:?} = {symbol:?}");
 
@@ -1771,14 +1805,6 @@ impl Compiler {
             &mut builder.cursor(),
             vmctx,
         );
-        save_last_wasm_entry_context(
-            &mut builder,
-            pointer_type,
-            &mut alias_regions,
-            vm_store_ctx,
-            try_call_block,
-        );
-
         // Create the invocation of wasm, which is notably done with a
         // `try_call` with an exception handler that's used to handle traps.
         let normal_return = builder.create_block();
@@ -1794,43 +1820,66 @@ impl Compiler {
             })
             .collect::<Vec<_>>();
 
-        // Then call the Wasm function with those arguments.
-        let signature = builder.func.import_signature(wasm_call_sig.clone());
-        let callee = {
-            let (namespace, index) = callee_key.into_raw_parts();
-            let name = ir::ExternalName::User(
-                builder
-                    .func
-                    .declare_imported_user_function(ir::UserExternalName { namespace, index }),
-            );
-            builder.func.dfg.ext_funcs.push(ir::ExtFuncData {
-                name,
-                signature,
-                colocated: true,
-                patchable: false,
-            })
+        // Then call the Wasm function with those arguments. If it has a second
+        // form, or may only run in the first, that is decided here.
+        let entry = yurt_suspend::Entry {
+            block: try_call_block,
+            callee: callee_key,
+            signature: wasm_call_sig,
+            args,
+            normal_return,
         };
+        let entries = match yurt_state {
+            Some(state) => state.entries(self, &mut builder, &mut alias_regions, entry),
+            None => vec![entry],
+        };
+        for entry in entries {
+            if builder.current_block() != Some(entry.block) {
+                builder.switch_to_block(entry.block);
+            }
+            save_last_wasm_entry_context(
+                &mut builder,
+                pointer_type,
+                &mut alias_regions,
+                vm_store_ctx,
+                entry.block,
+            );
 
-        let dfg = &mut builder.func.dfg;
-        let exception_table = dfg.exception_tables.push(ir::ExceptionTableData::new(
-            signature,
-            ir::BlockCall::new(
-                normal_return,
-                (0..wasm_call_sig.returns.len())
-                    .map(|i| ir::BlockArg::TryCallRet(i.try_into().unwrap())),
-                &mut dfg.value_lists,
-            ),
-            [ir::ExceptionTableItem::Default(ir::BlockCall::new(
-                exceptional_return,
-                None,
-                &mut dfg.value_lists,
-            ))],
-        ));
-        builder.ins().try_call(callee, &args, exception_table);
+            let returns = entry.signature.returns.len();
+            let signature = builder.func.import_signature(entry.signature);
+            let callee = {
+                let (namespace, index) = entry.callee.into_raw_parts();
+                let name = ir::ExternalName::User(
+                    builder
+                        .func
+                        .declare_imported_user_function(ir::UserExternalName { namespace, index }),
+                );
+                builder.func.dfg.ext_funcs.push(ir::ExtFuncData {
+                    name,
+                    signature,
+                    colocated: true,
+                    patchable: false,
+                })
+            };
 
-        builder.seal_block(try_call_block);
-        builder.seal_block(normal_return);
-        builder.seal_block(exceptional_return);
+            let dfg = &mut builder.func.dfg;
+            let exception_table = dfg.exception_tables.push(ir::ExceptionTableData::new(
+                signature,
+                ir::BlockCall::new(
+                    entry.normal_return,
+                    (0..returns).map(|i| ir::BlockArg::TryCallRet(i.try_into().unwrap())),
+                    &mut dfg.value_lists,
+                ),
+                [ir::ExceptionTableItem::Default(ir::BlockCall::new(
+                    exceptional_return,
+                    None,
+                    &mut dfg.value_lists,
+                ))],
+            ));
+            builder.ins().try_call(callee, &entry.args, exception_table);
+        }
+
+        builder.seal_all_blocks();
 
         // On the normal return path store all the results in the array we were
         // provided and return "true" for "returned successfully".
@@ -1973,7 +2022,16 @@ impl FunctionCompiler<'_> {
             write!(output, "{}", context.func.display()).unwrap();
         }
 
-        let compiled_code = compilation_result?;
+        let mut compiled_code = compilation_result?;
+
+        let mut yurt_suspend = None;
+        if let Some(calls) = self.cx.yurt_calls.take() {
+            let target = isa.triple().architecture;
+            let metadata = yurt_suspend::metadata(&compiled_code.buffer, target, &calls)
+                .map_err(|error| CompileError::Codegen(format!("{error:?}")))?;
+            yurt_suspend = Some(metadata);
+            compiled_code.buffer.clear_suspend_sites();
+        }
 
         // Give wasm functions, user defined code, a "preferred" alignment
         // instead of the minimum alignment as this can help perf in niche
@@ -1991,6 +2049,7 @@ impl FunctionCompiler<'_> {
             alignment,
         );
         compiled_function.constants = compiled_code.constants.clone();
+        compiled_function.yurt_suspend = yurt_suspend;
 
         if let Some((body, tunables)) = body_and_tunables {
             let data = body.get_binary_reader();

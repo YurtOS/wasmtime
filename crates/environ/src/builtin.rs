@@ -226,6 +226,11 @@ macro_rules! foreach_builtin_function {
             // results in `values` if `succeeded`, or otherwise the error
             // that is being raised.
             rr_leave(vmctx: vmctx, call: u32, values: pointer, kind: u8, succeeded: u8) -> bool;
+
+            // Returns the stock form of the function whose fast form starts at
+            // `code`, or `code` if that is a function of the host. Traps for
+            // everything else, such as a null pointer.
+            yurt_stock_form(vmctx: vmctx, code: pointer) -> pointer;
         }
     };
 }
@@ -432,6 +437,8 @@ impl BuiltinFunctionIndex {
             (@get gc_alloc_raw u32) => (TrapSentinel::Falsy);
             (@get array_new_data u32) => (TrapSentinel::Falsy);
             (@get array_new_elem u32) => (TrapSentinel::Falsy);
+
+            (@get yurt_stock_form pointer) => (TrapSentinel::NegativeOne);
 
             // The final epoch represents a trap
             (@get new_epoch u64) => (TrapSentinel::NegativeOne);
