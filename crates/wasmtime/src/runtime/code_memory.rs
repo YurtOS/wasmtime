@@ -43,6 +43,7 @@ pub struct CodeMemory {
     stack_map_data: Range<usize>,
     exception_data: Range<usize>,
     frame_tables_data: Range<usize>,
+    yurt_suspend_data: Range<usize>,
     func_name_data: Range<usize>,
     info_data: Range<usize>,
     wasm_dwarf: Range<usize>,
@@ -150,6 +151,7 @@ impl CodeMemory {
         let mut trap_data = 0..0;
         let mut exception_data = 0..0;
         let mut frame_tables_data = 0..0;
+        let mut yurt_suspend_data = 0..0;
         let mut wasm_data = 0..0;
         let mut address_map_data = 0..0;
         let mut stack_map_data = 0..0;
@@ -217,6 +219,7 @@ impl CodeMemory {
                 obj::ELF_WASMTIME_TRAPS => trap_data = range,
                 obj::ELF_WASMTIME_EXCEPTIONS => exception_data = range,
                 obj::ELF_WASMTIME_FRAMES => frame_tables_data = range,
+                obj::ELF_WASMTIME_YURT_SUSPEND => yurt_suspend_data = range,
                 obj::ELF_NAME_DATA => func_name_data = range,
                 obj::ELF_WASMTIME_INFO => info_data = range,
                 obj::ELF_WASMTIME_DWARF => wasm_dwarf = range,
@@ -275,6 +278,7 @@ impl CodeMemory {
             stack_map_data,
             exception_data,
             frame_tables_data,
+            yurt_suspend_data,
             func_name_data,
             wasm_dwarf,
             info_data,
@@ -342,6 +346,12 @@ impl CodeMemory {
     /// `wasmtime_environ::FrameTable::parse`.
     pub fn frame_tables(&self) -> &[u8] {
         &self.mmap[self.frame_tables_data.clone()]
+    }
+
+    /// Returns the encoded suspend section to pass to
+    /// `wasmtime_environ::yurt_suspend::Table::parse`.
+    pub fn yurt_suspend_data(&self) -> &[u8] {
+        &self.mmap[self.yurt_suspend_data.clone()]
     }
 
     /// Returns the concatenated Wasm bytecode section, or an empty slice if

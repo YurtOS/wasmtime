@@ -2468,10 +2468,22 @@ impl Config {
     /// guest can be copied instead of unwound.
     ///
     /// A module that exports one of Asyncify's functions must then have a
-    /// valid `yurt.asyncify-recipes` section. Other modules are not affected.
+    /// valid `yurt.asyncify-recipes` section. The guest must not be made to
+    /// unwind any more, because nothing in it checks for that. A continuation
+    /// can be rewound as before; a function that no suspended guest can have
+    /// been in then traps with [`Trap::NoStockForm`](crate::Trap::NoStockForm).
     ///
-    /// Supported on x86-64 and AArch64 with Cranelift. Incomplete: an engine
-    /// with this setting cannot be created yet.
+    /// The compiled module says where each call finds what it saves. That can
+    /// take 16 MiB and 8 times the size of the module, and a module that needs
+    /// more is refused. In a component, a function that the component lowers
+    /// traps like one without a frame when it is called while the guest
+    /// rewinds.
+    ///
+    /// Of other modules, only the trampolines to host functions change.
+    ///
+    /// Supported on x86-64 and AArch64 with Cranelift, and not together with
+    /// guest debugging. Incomplete: the function that copies the frames is not
+    /// there yet.
     ///
     /// The default value for this is `false`.
     pub fn yurt_copy_frames(&mut self, enable: bool) -> &mut Self {
@@ -3011,7 +3023,10 @@ impl Config {
                 !tunables.winch_callable,
                 "copying frames is not supported with Winch"
             );
-            bail!("copying frames is not complete in this version");
+            ensure!(
+                !tunables.debug_guest,
+                "copying frames is not supported with guest debugging"
+            );
         }
 
         if tunables.debug_native && !tunables.debug_symbols {
@@ -3181,6 +3196,15 @@ impl Config {
                     "incompatible settings requested for Cranelift and Wasmtime `unwind-info` settings"
                 );
             }
+        }
+
+        // The offsets of saved registers come from there.
+        if tunables.yurt_copy_frames
+            && !self
+                .compiler_config_mut()
+                .ensure_setting_unset_or_given("unwind_info", "true")
+        {
+            bail!("`native_unwind_info` cannot be disabled when frames are copied");
         }
 
         if target.operating_system == target_lexicon::OperatingSystem::Windows {

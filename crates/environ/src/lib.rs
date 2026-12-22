@@ -50,6 +50,7 @@ mod vmctxtypes;
 mod vmtypes;
 mod vmoffsets;
 mod wasm_error;
+pub mod yurt_suspend;
 
 pub use self::ext::*;
 pub use crate::address_map::*;

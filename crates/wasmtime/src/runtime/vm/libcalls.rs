@@ -468,6 +468,18 @@ fn table_get_lazy_init_func_ref(
     }
 }
 
+/// What a stock form calls instead of the function at `code` in a rewind.
+fn yurt_stock_form(
+    store: &mut dyn VMStore,
+    _instance: InstanceId,
+    code: *mut u8,
+) -> Result<*mut u8> {
+    match store.modules().yurt_stock_form(code.addr()) {
+        Some(stock) => Ok(code.with_addr(stock)),
+        None => bail!(Trap::NoStockForm),
+    }
+}
+
 /// Drop a GC reference.
 #[cfg(feature = "gc-drc")]
 #[inline]

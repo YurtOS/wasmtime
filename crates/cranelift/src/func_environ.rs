@@ -8,6 +8,7 @@ use crate::translate::{
     TargetEnvironment, VmctxLoadChain,
 };
 use crate::trap::TranslateTrap;
+use crate::yurt_suspend::Form;
 use crate::{
     BuiltinFunctionSignatures, Reachability, TRAP_ARRAY_OUT_OF_BOUNDS, TRAP_GC_HEAP_CORRUPT,
     TRAP_TABLE_OUT_OF_BOUNDS,
@@ -264,6 +265,9 @@ pub struct FuncEnvironment<'module_environment> {
 
     /// Cached alias regions for alias analysis.
     pub(crate) alias_regions: AliasRegions<VMOffsets<u8>>,
+
+    /// Which form of the function this is, if it has two.
+    pub(crate) yurt_form: Option<Form>,
 }
 
 impl<'module_environment> FuncEnvironment<'module_environment> {
@@ -333,6 +337,8 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
             func_body_offset,
 
             alias_regions: AliasRegions::new(offsets),
+
+            yurt_form: Form::new(translation, key),
         }
     }
 
@@ -393,6 +399,13 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
             // The next hint is for a later offset; nothing for this branch.
             return None;
         }
+    }
+
+    /// Whether the module has a stock form of this function: see
+    /// `crate::yurt_suspend`.
+    fn has_stock_form(&self, function: DefinedFuncIndex) -> bool {
+        self.translation
+            .has_yurt_stock_form(self.module.func_index(function))
     }
 
     pub(crate) fn pointer_type(&self) -> ir::Type {
@@ -2017,6 +2030,10 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
             // Then append the regular call arguments.
             real_call_args.extend_from_slice(wasm_call_args);
 
+            if let Some(state) = self.stock_state() {
+                return self.stock_direct_call(state, def_func_index, sig_ref, &real_call_args);
+            }
+
             // Finally, make the direct call!
             let callee = self
                 .env
@@ -2057,7 +2074,14 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
         // If we statically know the imported function (e.g. this is a
         // component-to-component call where we statically know both components)
         // then we can avoid doing an indirect call.
-        match self.env.translation.known_imported_functions[callee_index].as_ref() {
+        let mut known = self.env.translation.known_imported_functions[callee_index].as_ref();
+        if self.stock_state().is_some()
+            && let Some(KnownFunc::FuncKey(FuncKey::DefinedWasmFunction(..))) = known
+        {
+            // Which form this calls is known at run time.
+            known = None;
+        }
+        match known {
             // The import is always a compile-time builtin intrinsic. Make a
             // direct call to that function (presumably it will eventually be
             // inlined).
@@ -2160,6 +2184,7 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
                     .wasm_call()
                     .relative_to(import_off)
                     .load(&mut self.builder.cursor(), vmctx);
+                let func_addr = self.form_to_call(func_addr)?;
                 Ok(Reachability::Reachable(self.indirect_call_inst(
                     sig_ref,
                     func_addr,
@@ -2508,6 +2533,7 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
         // Then append the regular call arguments.
         real_call_args.extend_from_slice(call_args);
 
+        let func_addr = self.form_to_call(func_addr)?;
         Ok(self.indirect_call_inst(sig_ref, func_addr, &real_call_args))
     }
 
@@ -2581,6 +2607,116 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
         }
     }
 
+    /// The global with Asyncify's state, if the caller is a stock form.
+    fn stock_state(&self) -> Option<GlobalIndex> {
+        self.env.yurt_form.as_ref()?.stock_state()
+    }
+
+    /// Branches to a new block while the state is not 0, switches to another
+    /// one, and returns the first.
+    fn stock_branch(&mut self, state: GlobalIndex) -> WasmResult<Block> {
+        let state = self.env.translate_global_get(self.builder, state)?;
+        let rewinding = self.builder.create_block();
+        let normal = self.builder.create_block();
+        self.builder.set_cold_block(rewinding);
+        self.builder.ins().brif(state, rewinding, &[], normal, &[]);
+        self.builder.seal_block(rewinding);
+        self.builder.seal_block(normal);
+        self.builder.switch_to_block(normal);
+        Ok(rewinding)
+    }
+
+    /// The direct call of a stock form: to the callee's fast form in state 0,
+    /// else to its stock form.
+    fn stock_direct_call(
+        &mut self,
+        state: GlobalIndex,
+        callee: DefinedFuncIndex,
+        sig_ref: ir::SigRef,
+        args: &[ir::Value],
+    ) -> WasmResult<Reachability<CallRets>> {
+        let done = self.builder.create_block();
+        let returns = &self.builder.func.dfg.signatures[sig_ref].returns;
+        let types: SmallVec<[_; 4]> = returns.iter().map(|ret| ret.value_type).collect();
+        let results = types.into_iter();
+        let results = results.map(|ty| self.builder.append_block_param(done, ty));
+        let results: CallRets = results.collect();
+
+        let rewinding = self.stock_branch(state)?;
+        let fast = self
+            .env
+            .get_or_create_defined_func_ref(self.builder.func, callee);
+        let fast_results = self.direct_call_inst(fast, args);
+        self.jump(done, &fast_results);
+
+        self.builder.switch_to_block(rewinding);
+        if self.env.has_stock_form(callee) {
+            let key = FuncKey::YurtStockFunction(self.env.translation.module_index(), callee);
+            let (namespace, index) = key.into_raw_parts();
+            let name = ir::UserExternalName { namespace, index };
+            let name = self.builder.func.declare_imported_user_function(name);
+            let stock = self.builder.func.import_function(ir::ExtFuncData {
+                name: ir::ExternalName::User(name),
+                signature: sig_ref,
+                colocated: true,
+                patchable: false,
+            });
+            let stock_results = self.direct_call_inst(stock, args);
+            self.jump(done, &stock_results);
+        } else {
+            let null = self.builder.ins().iconst(self.env.pointer_type(), 0);
+            self.stock_form(null);
+            self.builder.ins().trap(crate::TRAP_INTERNAL_ASSERT);
+        }
+
+        self.builder.seal_block(done);
+        self.builder.switch_to_block(done);
+        self.handle_call_result_stackmap(&results, sig_ref);
+        Ok(Reachability::Reachable(results))
+    }
+
+    /// Asks the runtime for the stock form of the function at `code`.
+    fn stock_form(&mut self, code: ir::Value) -> ir::Value {
+        let builtin = self
+            .env
+            .builtin_functions
+            .yurt_stock_form(self.builder.func);
+        let vmctx = self.env.vmctx_val(&mut self.builder.cursor());
+        let call = self.builder.ins().call(builtin, &[vmctx, code]);
+        self.builder.func.dfg.first_result(call)
+    }
+
+    /// What a call to `code` calls: in a stock form while the state is not 0,
+    /// that is the stock form of the function there.
+    fn form_to_call(&mut self, code: ir::Value) -> WasmResult<ir::Value> {
+        let Some(state) = self.stock_state() else {
+            return Ok(code);
+        };
+        let done = self.builder.create_block();
+        let ty = self.env.pointer_type();
+        let result = self.builder.append_block_param(done, ty);
+        let rewinding = self.stock_branch(state)?;
+        self.jump(done, &[code]);
+        self.builder.switch_to_block(rewinding);
+        let stock = self.stock_form(code);
+        self.jump(done, &[stock]);
+        self.builder.seal_block(done);
+        self.builder.switch_to_block(done);
+        Ok(result)
+    }
+
+    fn jump(&mut self, block: Block, args: &[ir::Value]) {
+        let args: SmallVec<[BlockArg; 4]> = args.iter().map(|arg| (*arg).into()).collect();
+        self.builder.ins().jump(block, &args);
+    }
+
+    /// Comes directly before the instruction that makes a call.
+    fn mark(&mut self) {
+        if let Some(form) = &self.env.yurt_form {
+            form.mark(self.builder);
+        }
+    }
+
     fn direct_call_inst(&mut self, callee: ir::FuncRef, args: &[ir::Value]) -> CallRets {
         let sig_ref = self.builder.func.dfg.ext_funcs[callee].signature;
         if self.tail {
@@ -2589,6 +2725,7 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
         } else if let Some((exception_table, continuation_block, results)) =
             self.exception_table(sig_ref)
         {
+            self.mark();
             let inst = self.builder.ins().try_call(callee, args, exception_table);
             self.handle_call_result_stackmap(&results, sig_ref);
             self.builder.switch_to_block(continuation_block);
@@ -2596,6 +2733,7 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
             self.attach_tags(inst);
             results
         } else {
+            self.mark();
             let inst = self.builder.ins().call(callee, args);
             let results = self.results_from_call_inst(inst);
             self.handle_call_result_stackmap(&results, sig_ref);
@@ -2618,6 +2756,7 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
         } else if let Some((exception_table, continuation_block, results)) =
             self.exception_table(sig_ref)
         {
+            self.mark();
             let inst = self
                 .builder
                 .ins()
@@ -2628,6 +2767,7 @@ impl<'a, 'func, 'module_env> Call<'a, 'func, 'module_env> {
             self.attach_tags(inst);
             results
         } else {
+            self.mark();
             let inst = self.builder.ins().call_indirect(sig_ref, func_addr, args);
             let results = self.results_from_call_inst(inst);
             self.handle_call_result_stackmap(&results, sig_ref);
@@ -3465,6 +3605,12 @@ impl FuncEnvironment<'_> {
         builder: &mut FunctionBuilder<'_>,
         global_index: GlobalIndex,
     ) -> WasmResult<ir::Value> {
+        if let Some(form) = &self.yurt_form
+            && form.is_zero(global_index)
+        {
+            return Ok(builder.ins().iconst(ir::types::I32, 0));
+        }
+
         match self.get_const_value_for_global(global_index) {
             Some(value) => match value {
                 GlobalConstValue::I32(x) => Ok(builder.ins().iconst(ir::types::I32, i64::from(x))),

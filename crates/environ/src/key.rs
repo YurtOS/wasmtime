@@ -50,6 +50,10 @@ pub enum FuncKeyKind {
     /// Initialization function for a module, such as initializing "complicated"
     /// globals and passive element segments.
     ModuleStartup = FuncKey::new_kind(0b1001),
+
+    /// The second form of a Wasm-defined function of an Asyncified module: see
+    /// `Tunables::yurt_copy_frames`.
+    YurtStockFunction = FuncKey::new_kind(0b1010),
 }
 
 impl From<FuncKeyKind> for u32 {
@@ -78,6 +82,7 @@ impl FuncKeyKind {
             }
             x if x == Self::PulleyHostCall.into() => Self::PulleyHostCall,
             x if x == Self::ModuleStartup.into() => Self::ModuleStartup,
+            x if x == Self::YurtStockFunction.into() => Self::YurtStockFunction,
 
             #[cfg(feature = "component-model")]
             x if x == Self::ComponentTrampoline.into() => Self::ComponentTrampoline,
@@ -132,7 +137,8 @@ impl FuncKeyNamespace {
         match FuncKeyKind::from_raw(raw & FuncKey::KIND_MASK) {
             FuncKeyKind::DefinedWasmFunction
             | FuncKeyKind::ArrayToWasmTrampoline
-            | FuncKeyKind::ModuleStartup => Self(raw),
+            | FuncKeyKind::ModuleStartup
+            | FuncKeyKind::YurtStockFunction => Self(raw),
             FuncKeyKind::WasmToArrayTrampoline
             | FuncKeyKind::WasmToBuiltinTrampoline
             | FuncKeyKind::PatchableToBuiltinTrampoline
@@ -267,6 +273,11 @@ pub enum FuncKey {
     /// This function has the `Abi` specified and will initialize the module
     /// specified.
     ModuleStartup(Abi, StaticModuleIndex),
+
+    /// The second form of a Wasm-defined function of an Asyncified module,
+    /// which runs only while the guest rewinds and until it returns: see
+    /// `Tunables::yurt_copy_frames`.
+    YurtStockFunction(StaticModuleIndex, DefinedFuncIndex),
 }
 
 impl Ord for FuncKey {
@@ -362,6 +373,12 @@ impl FuncKey {
                 let index = abi.into_raw();
                 (namespace, index)
             }
+            FuncKey::YurtStockFunction(module, def_func) => {
+                assert_eq!(module.as_u32() & Self::KIND_MASK, 0);
+                let namespace = FuncKeyKind::YurtStockFunction.into_raw() | module.as_u32();
+                let index = def_func.as_u32();
+                (namespace, index)
+            }
         };
         (FuncKeyNamespace(namespace), FuncKeyIndex(index))
     }
@@ -385,6 +402,7 @@ impl FuncKey {
     pub fn abi(self) -> Abi {
         match self {
             FuncKey::DefinedWasmFunction(_, _) => Abi::Wasm,
+            FuncKey::YurtStockFunction(_, _) => Abi::Wasm,
             FuncKey::ArrayToWasmTrampoline(_, _) => Abi::Array,
             FuncKey::WasmToArrayTrampoline(_) => Abi::Wasm,
             FuncKey::WasmToBuiltinTrampoline(_) => Abi::Wasm,
@@ -489,6 +507,11 @@ impl FuncKey {
                 let abi = Abi::from_raw(b);
                 Self::ModuleStartup(abi, module)
             }
+            FuncKeyKind::YurtStockFunction => {
+                let module = StaticModuleIndex::from_u32(a & Self::MODULE_MASK);
+                let def_func = DefinedFuncIndex::from_u32(b);
+                Self::YurtStockFunction(module, def_func)
+            }
         }
     }
 
@@ -509,6 +532,15 @@ impl FuncKey {
     pub fn into_raw_u64(&self) -> u64 {
         let (hi, lo) = self.into_raw_parts();
         (u64::from(hi) << 32) | u64::from(lo)
+    }
+
+    /// The Wasm-defined function that this key is a form of, if it is one.
+    pub fn wasm_function(self) -> Option<(StaticModuleIndex, DefinedFuncIndex)> {
+        match self {
+            Self::DefinedWasmFunction(module, def_func)
+            | Self::YurtStockFunction(module, def_func) => Some((module, def_func)),
+            _ => None,
+        }
     }
 
     /// Unwrap a `FuncKey::DefinedWasmFunction` or else panic.
@@ -584,6 +616,7 @@ impl FuncKey {
     pub fn is_store_invariant(&self) -> bool {
         match self {
             Self::DefinedWasmFunction(..)
+            | Self::YurtStockFunction(..)
             | Self::ArrayToWasmTrampoline(..)
             | Self::ModuleStartup(..) => false,
             Self::WasmToArrayTrampoline(..)

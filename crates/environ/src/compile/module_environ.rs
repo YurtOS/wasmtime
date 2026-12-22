@@ -254,6 +254,9 @@ pub struct ModuleTranslation<'data> {
     /// [`Tunables::yurt_copy_frames`] is enabled.
     pub yurt_records: Option<super::YurtRecords>,
 
+    /// How much space what the calls save may take in the compiled module.
+    pub yurt_values: crate::yurt_suspend::Budget,
+
     /// Per-function [`BranchHintReader`]s from the `metadata.code.branch_hint`
     /// section, keyed by function index. Populated only when
     /// [`Tunables::branch_hinting`] is enabled.
@@ -345,6 +348,7 @@ impl<'data> ModuleTranslation<'data> {
             code_index: 0,
             types: None,
             yurt_records: None,
+            yurt_values: Default::default(),
             runtime_data_map: Default::default(),
             passive_elem_map: Default::default(),
             branch_hints: HashMap::default(),
@@ -369,6 +373,14 @@ impl<'data> ModuleTranslation<'data> {
             .expect("module type information to be available")
     }
 
+    /// Whether this function is compiled in a second form: see
+    /// [`Tunables::yurt_copy_frames`].
+    pub fn has_yurt_stock_form(&self, function: FuncIndex) -> bool {
+        self.yurt_records
+            .as_ref()
+            .is_some_and(|records| records.calls(function).is_some())
+    }
+
     /// Get this translation's module's index.
     pub fn module_index(&self) -> StaticModuleIndex {
         self.module.module_index
@@ -381,6 +393,20 @@ pub struct FunctionBodyData<'a> {
     pub body: FunctionBody<'a>,
     /// Validator for the function body
     pub validator: FuncToValidate<ValidatorResources>,
+}
+
+impl Clone for FunctionBodyData<'_> {
+    fn clone(&self) -> Self {
+        FunctionBodyData {
+            body: self.body.clone(),
+            validator: FuncToValidate {
+                resources: self.validator.resources.clone(),
+                index: self.validator.index,
+                ty: self.validator.ty,
+                features: self.validator.features,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -456,6 +482,7 @@ impl<'a, 'data> ModuleEnvironment<'a, 'data> {
         data: &'data [u8],
     ) -> Result<ModuleTranslation<'data>> {
         self.result.wasm = data;
+        self.result.yurt_values = crate::yurt_suspend::Budget::new(data.len());
 
         for payload in parser.parse_all(data) {
             self.translate_payload(payload?)?;

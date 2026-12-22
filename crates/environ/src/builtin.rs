@@ -196,6 +196,11 @@ macro_rules! foreach_builtin_function {
             );
             #[cfg(feature = "stack-switching")]
             asan_finish_switch_fiber(vmctx: vmctx, fake_stack: pointer, current_csi: pointer);
+
+            // Returns the stock form of the function whose fast form starts at
+            // `code`, or `code` if that is a function of the host. Traps for
+            // everything else, such as a null pointer.
+            yurt_stock_form(vmctx: vmctx, code: pointer) -> pointer;
         }
     };
 }
@@ -402,6 +407,8 @@ impl BuiltinFunctionIndex {
             (@get gc_alloc_raw u32) => (TrapSentinel::Falsy);
             (@get array_new_data u32) => (TrapSentinel::Falsy);
             (@get array_new_elem u32) => (TrapSentinel::Falsy);
+
+            (@get yurt_stock_form pointer) => (TrapSentinel::NegativeOne);
 
             // The final epoch represents a trap
             (@get new_epoch u64) => (TrapSentinel::NegativeOne);

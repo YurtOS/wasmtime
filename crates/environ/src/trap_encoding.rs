@@ -303,6 +303,10 @@ generate_trap_type! {
         /// two guests, than the store's hostcall fuel allows.
         HostcallFuelExhausted = "too much data is being copied between the host and the guest: fuel allocated for hostcalls has been exhausted",
 
+        /// The guest rewinds into a function that no suspended guest can have
+        /// been in: see `Config::yurt_copy_frames`.
+        NoStockForm = "a rewind called a function without records of what it saves",
+
         // if adding a variant here be sure to update `trap.rs` and `trap.h` as
         // mentioned above
     }

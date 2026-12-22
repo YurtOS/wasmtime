@@ -17,6 +17,7 @@
 use crate::prelude::*;
 use crate::{FuncIndex, GlobalIndex, ModuleTranslation};
 use std::io::Read;
+use std::sync::Arc;
 use wasmparser::types::TypesRef;
 use wasmparser::{
     ConstExpr, ElementItems, ExternalKind, FunctionBody, Operator, Parser, Payload, TableInit,
@@ -60,13 +61,22 @@ pub struct YurtRecords {
     pub functions: Vec<RecordedFunction>,
 }
 
+impl YurtRecords {
+    /// The recorded calls of a function, at least one. A function that has some
+    /// has a stock form.
+    pub fn calls(&self, function: FuncIndex) -> Option<&Arc<[RecordedCall]>> {
+        let index = self.functions.binary_search_by_key(&function, |f| f.index);
+        Some(&self.functions[index.ok()?].calls)
+    }
+}
+
 /// The records of one function.
 #[derive(Debug, PartialEq)]
 pub struct RecordedFunction {
     /// The function.
     pub index: FuncIndex,
     /// Its recorded calls, by increasing ordinal.
-    pub calls: Vec<RecordedCall>,
+    pub calls: Arc<[RecordedCall]>,
 }
 
 /// What one call saves.
@@ -421,6 +431,11 @@ impl<'a> Contents<'a> {
             control || stores.is_empty(),
             "function {function} writes Asyncify's state"
         );
+        // What it calls would run in a form for the state before.
+        ensure!(
+            !control || calls == 0,
+            "function {function} controls Asyncify and calls a function"
+        );
         Ok(calls)
     }
 
@@ -489,7 +504,7 @@ impl<'a> Contents<'a> {
         }
         Ok(RecordedFunction {
             index: FuncIndex::from_u32(index),
-            calls: recorded,
+            calls: recorded.into(),
         })
     }
 }
@@ -690,7 +705,7 @@ mod tests {
             controls: [2, 4, 3, 5, 3].map(FuncIndex::from_u32),
             functions: vec![RecordedFunction {
                 index: FuncIndex::from_u32(6),
-                calls: vec![
+                calls: Arc::new([
                     RecordedCall {
                         ordinal: 0,
                         writes: vec![
@@ -708,7 +723,7 @@ mod tests {
                             local(3, RecordedType::F32, false),
                         ],
                     },
-                ],
+                ]),
             }],
         };
         assert_eq!(with("", RECORDS).unwrap(), Some(expected));
@@ -870,6 +885,15 @@ mod tests {
             }
         }
         refused(with("(start $stop)", RECORDS), "which controls Asyncify");
+        for call in ["call $leaf", "(call_indirect (i32.const 0))"] {
+            let set = "global.set $descriptor)";
+            let calls = HEAD.replacen(set, &format!("global.set $descriptor {call})"), 1);
+            assert_ne!(calls, HEAD);
+            refused(
+                read_wat(&format!("(module {calls})"), RECORDS),
+                "controls Asyncify and calls a function",
+            );
+        }
         let twice = "(elem func $checkpoint2)";
         let head = HEAD.replace(
             "(import \"env\" \"other\"",
@@ -1171,11 +1195,11 @@ mod tests {
                 assert!(index == 6 || (8..7 + functions).contains(&index));
                 // Of `$guest`, whose last local is a reference, or another.
                 let (calls, locals) = if index == 6 { (3, 5) } else { (2, 4) };
-                for call in function.calls {
+                for call in &*function.calls {
                     assert!(call.ordinal < calls);
-                    for write in call.writes {
+                    for write in &call.writes {
                         if let RecordedWrite::Local { index, .. } = write {
-                            assert!(index < locals);
+                            assert!(*index < locals);
                         }
                     }
                 }

@@ -86,6 +86,14 @@ pub const ELF_WASMTIME_EXCEPTIONS: &str = ".wasmtime.exceptions";
 /// offsets are relative to the start of the text segment.
 pub const ELF_WASMTIME_FRAMES: &str = ".wasmtime.frames";
 
+/// A custom binary-encoded section of the wasmtime compilation artifacts which
+/// says where the values are that a suspended guest saves.
+///
+/// Only there if `Tunables::yurt_copy_frames` is on. Its format is defined by
+/// [`crate::yurt_suspend`]. Its code offsets are relative to the start of the
+/// text segment.
+pub const ELF_WASMTIME_YURT_SUSPEND: &str = ".wasmtime.yurt.suspend";
+
 /// A custom section which consists of just 1 byte which is either 0 or 1 as to
 /// whether BTI is enabled.
 pub const ELF_WASM_BTI: &str = ".wasmtime.bti";

@@ -139,6 +139,13 @@ pub fn translate_operator(
         }
     }
 
+    if let Operator::Call { .. } | Operator::CallIndirect { .. } = op {
+        let reachable = environ.is_reachable();
+        if let Some(form) = &mut environ.yurt_form {
+            form.begin_call(builder, reachable);
+        }
+    }
+
     if !environ.is_reachable() {
         translate_unreachable_operator(&op, builder, environ)?;
         return Ok(());
