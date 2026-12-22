@@ -444,6 +444,9 @@ pub(crate) fn emit(
                 sink.add_call_site();
             }
             state.post_call_debug_tag_offset = Some(sink.cur_offset());
+            if let Some(suspend_state) = &call_info.suspend_state {
+                sink.add_suspend_site(suspend_state, state.frame_layout());
+            }
 
             // Reclaim the outgoing argument area that was released by the
             // callee, to ensure that StackAMode values are always computed from
@@ -526,6 +529,9 @@ pub(crate) fn emit(
                 sink.add_call_site();
             }
             state.post_call_debug_tag_offset = Some(sink.cur_offset());
+            if let Some(suspend_state) = &call_info.suspend_state {
+                sink.add_suspend_site(suspend_state, state.frame_layout());
+            }
 
             // Reclaim the outgoing argument area that was released by the callee, to ensure that
             // StackAMode values are always computed from a consistent SP.

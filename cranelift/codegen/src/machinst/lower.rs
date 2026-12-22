@@ -11,9 +11,10 @@ use crate::inst_predicates::{
 };
 use crate::ir::{
     ArgumentPurpose, Block, BlockArg, Constant, ConstantData, DataFlowGraph, ExternalName,
-    Function, GlobalValue, GlobalValueData, Immediate, Inst, InstructionData, RelSourceLoc, SigRef,
-    Signature, Type, Value, ValueDef, ValueLabelAssignments, ValueLabelStart,
+    Function, GlobalValue, GlobalValueData, Immediate, Inst, InstructionData, Opcode, RelSourceLoc,
+    SigRef, Signature, Type, Value, ValueDef, ValueLabelAssignments, ValueLabelStart,
 };
+use crate::machinst::suspend::SuspendState;
 use crate::machinst::valueregs::InvalidSentinel;
 use crate::machinst::{
     ABIMachineSpec, BackwardsInsnIndex, BlockIndex, BlockLoweringOrder, CallArgList, CallInfo,
@@ -24,6 +25,7 @@ use crate::machinst::{
 use crate::settings::Flags;
 use crate::{CodegenError, CodegenResult, trace};
 use crate::{FxHashMap, FxHashSet};
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt::Debug;
 use cranelift_control::ControlPlane;
@@ -223,6 +225,9 @@ pub struct Lower<'func, I: VCodeInst> {
     /// Effectful instructions that have been sunk; they are not codegen'd at
     /// their original locations.
     inst_sunk: FxHashSet<Inst>,
+
+    /// The `suspend_state` before each call that has one.
+    suspend_states: FxHashMap<Inst, Inst>,
 
     /// Instructions collected for the CLIF inst in progress, in forward order.
     ir_insts: Vec<I>,
@@ -478,9 +483,24 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         let mut cur_color = 0;
         let mut block_end_colors = SecondaryMap::with_default(InstColor::new(0));
         let mut side_effect_inst_entry_colors = SecondaryMap::with_default(InstColor::new(0));
+        let mut suspend_states = FxHashMap::default();
         for bb in f.layout.blocks() {
             cur_color += 1;
+            let mut suspend_state = None;
             for inst in f.layout.block_insts(bb) {
+                // The marker is not a barrier: the call after it takes the
+                // values, and a load before it may still be merged into an
+                // instruction behind it.
+                let opcode = f.dfg.insts[inst].opcode();
+                if opcode == Opcode::SuspendState {
+                    suspend_state = Some(inst);
+                    continue;
+                }
+                if opcode.is_call()
+                    && let Some(state) = suspend_state.take()
+                {
+                    suspend_states.insert(inst, state);
+                }
                 let side_effect = has_lowering_side_effect(f, inst);
 
                 trace!("bb {} inst {} has color {}", bb, inst, cur_color);
@@ -508,6 +528,7 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             value_lowered_uses: SecondaryMap::default(),
             opportunistic_defs: FxHashMap::default(),
             inst_sunk: FxHashSet::default(),
+            suspend_states,
             cur_scan_entry_color: None,
             cur_inst: None,
             ir_insts: vec![],
@@ -695,7 +716,8 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
         try_call_info: Option<TryCallInfo>,
         patchable: bool,
     ) -> CallInfo<T> {
-        self.vcode.abi().gen_call_info(
+        let suspend_state = self.gen_suspend_state();
+        let info = self.vcode.abi().gen_call_info(
             self.vcode.sigs(),
             sig,
             dest,
@@ -703,7 +725,23 @@ impl<'func, I: VCodeInst> Lower<'func, I> {
             defs,
             try_call_info,
             patchable,
-        )
+        );
+        CallInfo {
+            suspend_state,
+            ..info
+        }
+    }
+
+    /// The `suspend_state` of the call being lowered.
+    fn gen_suspend_state(&mut self) -> Option<Box<SuspendState>> {
+        let marker = *self.suspend_states.get(&self.cur_inst?)?;
+        let f = self.f;
+        let InstructionData::SuspendState { imm, .. } = f.dfg.insts[marker] else {
+            unreachable!()
+        };
+        let reg = |value| self.put_value_in_regs(value).only_reg().unwrap();
+        let values = f.dfg.inst_args(marker);
+        Some(SuspendState::new(&f.dfg, imm.bits(), values, reg))
     }
 
     /// Has this instruction been sunk to a use-site (i.e., away from its

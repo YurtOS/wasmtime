@@ -957,6 +957,9 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
                 }
             }
             collector.reg_clobbers(info.clobbers);
+            if let Some(suspend_state) = &mut info.suspend_state {
+                suspend_state.collect_operands(collector);
+            }
             if let Some(try_call_info) = &mut info.try_call_info {
                 try_call_info.collect_operands(collector);
             }
@@ -976,6 +979,9 @@ fn aarch64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
                 }
             }
             collector.reg_clobbers(info.clobbers);
+            if let Some(suspend_state) = &mut info.suspend_state {
+                suspend_state.collect_operands(collector);
+            }
             if let Some(try_call_info) = &mut info.try_call_info {
                 try_call_info.collect_operands(collector);
             }
@@ -2889,7 +2895,8 @@ impl Inst {
                     .as_ref()
                     .map(|tci| pretty_print_try_call(tci))
                     .unwrap_or_default();
-                format!("bl 0{try_call}")
+                let suspend = pretty_print_suspend_state(&info.suspend_state);
+                format!("bl 0{try_call}{suspend}")
             }
             &Inst::CallInd { ref info } => {
                 let rn = pretty_print_reg(info.dest);
@@ -2898,7 +2905,8 @@ impl Inst {
                     .as_ref()
                     .map(|tci| pretty_print_try_call(tci))
                     .unwrap_or_default();
-                format!("blr {rn}{try_call}")
+                let suspend = pretty_print_suspend_state(&info.suspend_state);
+                format!("blr {rn}{try_call}{suspend}")
             }
             &Inst::ReturnCall { ref info } => {
                 let mut s = format!(

@@ -37,6 +37,7 @@ pub(crate) struct Formats {
     pub(crate) unary_ieee16: Rc<InstructionFormat>,
     pub(crate) unary_ieee32: Rc<InstructionFormat>,
     pub(crate) unary_ieee64: Rc<InstructionFormat>,
+    pub(crate) suspend_state: Rc<InstructionFormat>,
     pub(crate) unary_imm: Rc<InstructionFormat>,
     pub(crate) exception_handler_address: Rc<InstructionFormat>,
 }
@@ -87,6 +88,11 @@ impl Formats {
             multiary: Builder::new("MultiAry").varargs().build(),
 
             nullary: Builder::new("NullAry").build(),
+
+            suspend_state: Builder::new("SuspendState")
+                .imm(&imm.imm64)
+                .varargs()
+                .build(),
 
             shuffle: Builder::new("Shuffle")
                 .value()

@@ -1182,6 +1182,21 @@ impl<'a> EgraphPass<'a> {
                 while cursor.current_inst().is_some() {
                     cursor.remove_inst();
                 }
+                // A `suspend_state` before the trap belongs to a call after
+                // it, which is gone.
+                let crate::ir::function::FunctionStencil { layout, dfg, .. } =
+                    &mut cursor.func.stencil;
+                let mut prev = layout.prev_inst(trap);
+                while let Some(inst) = prev {
+                    let opcode = dfg.insts[inst].opcode();
+                    if opcode == crate::ir::Opcode::SuspendState {
+                        layout.remove_inst(inst);
+                    }
+                    if opcode == crate::ir::Opcode::SuspendState || opcode.is_call() {
+                        break;
+                    }
+                    prev = layout.prev_inst(inst);
+                }
                 return;
             }
             SkeletonInstSimplification::Remove => {

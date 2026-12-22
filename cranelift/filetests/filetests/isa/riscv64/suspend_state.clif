@@ -1,0 +1,11 @@
+test compile expect-fail
+target riscv64
+
+; Only x86-64 and AArch64 lower the marker.
+function %f(i64) {
+    fn0 = %g()
+block0(v0: i64):
+    suspend_state 0, v0
+    call fn0()
+    return
+}

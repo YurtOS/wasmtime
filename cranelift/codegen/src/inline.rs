@@ -129,6 +129,7 @@ pub(crate) fn do_inlining(
         // not. When they do, then we back up to this previous cursor position
         // so that our traversal will then continue over the inlined body.
         let mut prev_pos;
+        let mut suspend_state = false;
 
         while let Some(inst) = {
             prev_pos = cursor.position();
@@ -138,6 +139,17 @@ pub(crate) fn do_inlining(
             // our cursor-position-updating and block-splitting-during-inlining
             // shenanigans below.
             debug_assert_eq!(Some(block), cursor.func.layout.inst_block(inst));
+
+            // A `suspend_state` describes the frame of the call after it, so
+            // that call stays.
+            let opcode = cursor.func.dfg.insts[inst].opcode();
+            if opcode == ir::Opcode::SuspendState {
+                suspend_state = true;
+                continue;
+            }
+            if opcode.is_call() && core::mem::take(&mut suspend_state) {
+                continue;
+            }
 
             match cursor.func.dfg.insts[inst] {
                 ir::InstructionData::Call { func_ref, .. }

@@ -1,0 +1,41 @@
+test inline precise-output
+target x86_64
+
+function %callee(i32) -> i32 {
+block0(v0: i32):
+    v9 = iconst.i32 1
+    v1 = iadd v0, v9
+    return v1
+}
+
+; (no functions inlined into %callee)
+
+function %caller(i32) -> i32 {
+    ;; The first call has a marker and stays. The second is inlined.
+    fn0 = %callee(i32) -> i32
+block0(v0: i32):
+    suspend_state 0, v0
+    v1 = call fn0(v0)
+    v2 = call fn0(v1)
+    return v2
+}
+
+; function %caller(i32) -> i32 fast {
+;     sig0 = (i32) -> i32 fast
+;     fn0 = %callee sig0
+;
+; block0(v0: i32):
+;     suspend_state 0, v0
+;     v1 = call fn0(v0)
+;     jump block1
+;
+; block1:
+;     v4 = iconst.i32 1
+;     v5 = iadd.i32 v1, v4  ; v4 = 1
+;     jump block2(v5)
+;
+; block2(v3: i32):
+;     v2 -> v3
+;     return v2
+; }
+

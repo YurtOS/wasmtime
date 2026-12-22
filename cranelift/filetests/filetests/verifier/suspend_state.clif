@@ -1,0 +1,53 @@
+test verifier
+
+function %good(i32, f64, i8x16) {
+    fn0 = %f()
+block0(v0: i32, v1: f64, v2: i8x16):
+    suspend_state 0, v0, v1, v2
+    v9 = iconst.i32 1
+    v3 = iadd v0, v9
+    call fn0()
+    suspend_state 0
+    call fn0()
+    return
+}
+
+function %no_call(i32) {
+block0(v0: i32):
+    suspend_state 0, v0 ; error: suspend_state is not followed by a call that returns
+    return
+}
+
+function %call_in_next_block(i32) {
+    fn0 = %f()
+block0(v0: i32):
+    suspend_state 0, v0 ; error: suspend_state is not followed by a call that returns
+    jump block1
+block1:
+    call fn0()
+    return
+}
+
+function %two_markers(i32) {
+    fn0 = %f()
+block0(v0: i32):
+    suspend_state 0, v0 ; error: suspend_state is not followed by a call that returns
+    suspend_state 1, v0
+    call fn0()
+    return
+}
+
+function %return_call(i32) tail {
+    fn0 = %f() tail
+block0(v0: i32):
+    suspend_state 0, v0 ; error: suspend_state is not followed by a call that returns
+    return_call fn0()
+}
+
+function %wide(i128) {
+    fn0 = %f()
+block0(v0: i128):
+    suspend_state 0, v0 ; error: suspend_state cannot keep v0, which has type i128
+    call fn0()
+    return
+}

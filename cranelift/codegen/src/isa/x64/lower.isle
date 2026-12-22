@@ -5475,6 +5475,12 @@
 (rule (lower (nop))
       (invalid_reg))
 
+;; Rules for `suspend_state` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+;; The call that follows takes the values.
+(rule (lower (suspend_state _ _))
+      (output_none))
+
 ;; Rules for `sequence_point` ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 (rule (lower (sequence_point))

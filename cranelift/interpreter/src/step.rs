@@ -1329,6 +1329,7 @@ where
 
         Opcode::GetExceptionHandlerAddress => unimplemented!("GetExceptionHandlerAddress"),
 
+        Opcode::SuspendState => ControlFlow::Continue,
         Opcode::SequencePoint => unimplemented!("SequencePoint"),
     })
 }

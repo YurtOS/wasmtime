@@ -3433,6 +3433,9 @@ impl MachInstEmit for Inst {
                     sink.add_call_site();
                 }
                 state.post_call_debug_tag_offset = Some(sink.cur_offset());
+                if let Some(suspend_state) = &info.suspend_state {
+                    sink.add_suspend_site(suspend_state, &state.frame_layout);
+                }
 
                 if info.callee_pop_size > 0 {
                     let callee_pop_size =
@@ -3485,6 +3488,9 @@ impl MachInstEmit for Inst {
                     sink.add_call_site();
                 }
                 state.post_call_debug_tag_offset = Some(sink.cur_offset());
+                if let Some(suspend_state) = &info.suspend_state {
+                    sink.add_suspend_site(suspend_state, &state.frame_layout);
+                }
 
                 if info.callee_pop_size > 0 {
                     let callee_pop_size =

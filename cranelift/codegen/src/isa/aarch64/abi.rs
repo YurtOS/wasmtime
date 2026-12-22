@@ -1217,6 +1217,7 @@ impl ABIMachineSpec for AArch64MachineDeps {
                 callee_pop_size: 0,
                 try_call_info: None,
                 patchable: false,
+                suspend_state: None,
             }),
         });
         insts

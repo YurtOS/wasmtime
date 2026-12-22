@@ -1,0 +1,30 @@
+test optimize precise-output
+set opt_level=speed
+set enable_verifier=true
+target x86_64
+
+;; The fold of a trap with a known condition removes the call after it, so the
+;; call's `suspend_state` goes too. One that belongs to an earlier call stays.
+
+function %trap_before_call(i32) {
+    fn0 = colocated u0:0()
+block0(v1: i32):
+    v0 = iconst.i32 0
+    suspend_state 0, v1
+    call fn0()
+    suspend_state 1, v1
+    trapz v0, user1
+    call fn0()
+    return
+}
+
+; function %trap_before_call(i32) fast {
+;     sig0 = () fast
+;     fn0 = colocated u0:0 sig0
+;
+; block0(v1: i32):
+;     suspend_state 0, v1
+;     call fn0()
+;     trap user1
+; }
+

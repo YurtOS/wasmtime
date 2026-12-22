@@ -206,8 +206,8 @@ use crate::ir::{
 };
 use crate::isa::unwind::UnwindInst;
 use crate::machinst::{
-    BlockIndex, FrameLayout, MachInstLabelUse, TextSectionBuilder, VCodeConstant, VCodeConstants,
-    VCodeInst,
+    BlockIndex, FrameLayout, MachInstLabelUse, MachSuspendSite, RealReg, SuspendState,
+    TextSectionBuilder, VCodeConstant, VCodeConstants, VCodeInst,
 };
 use crate::trace;
 use crate::{VCodeConstantData, timing};
@@ -422,6 +422,8 @@ pub struct MachBufferInner {
     pub(crate) patchable_call_sites: SmallVec<[MachPatchableCallSite; 16]>,
     /// Any debug tags referring to this code.
     pub(crate) debug_tags: Vec<MachDebugTags>,
+    /// The answers to `suspend_state`, in code order.
+    pub(crate) suspend_sites: Vec<MachSuspendSite>,
     /// Pool of debug tags referenced by `MachDebugTags` entries.
     pub(crate) debug_tag_pool: Vec<DebugTag>,
     /// Any user stack maps for this code.
@@ -563,6 +565,7 @@ impl<I: VCodeInst> MachBuffer<I> {
             call_sites: SmallVec::new(),
             patchable_call_sites: SmallVec::new(),
             debug_tags: vec![],
+            suspend_sites: vec![],
             debug_tag_pool: vec![],
             user_stack_maps: SmallVec::new(),
             unwind_info: SmallVec::new(),
@@ -1803,6 +1806,12 @@ impl<I: VCodeInst> MachBuffer<I> {
         });
     }
 
+    /// Record where the values of the call that ends at the current offset are.
+    pub(crate) fn add_suspend_site(&mut self, state: &SuspendState, layout: &FrameLayout) {
+        let site = state.site(self.cur_offset(), layout);
+        self.inner.suspend_sites.push(site);
+    }
+
     /// Add a patchable call record at the current offset. The actual
     /// call is expected to have been emitted; the VCodeInst trait
     /// specifies how to NOP it out, and we carry that information to
@@ -1956,6 +1965,40 @@ impl MachBufferFinalized {
     /// Get a list of source location mapping tuples in sorted-by-start-offset order.
     pub fn get_srclocs_sorted(&self) -> &[MachSrcLoc] {
         &self.srclocs[..]
+    }
+
+    /// Where the values of each `suspend_state` are, in code order. A marker
+    /// whose call was removed as unreachable has no entry.
+    pub fn suspend_sites(&self) -> &[MachSuspendSite] {
+        &self.suspend_sites
+    }
+
+    /// The callee-saved registers this function saves, each with the offset
+    /// of its copy from the frame pointer. Of a float register that is the
+    /// low 8 bytes on AArch64 and all 16 on x86-64.
+    ///
+    /// This is read from the unwind information. `None` if the function saves a
+    /// register that is not in there: because the information is turned off, or
+    /// because it cannot express the save of a whole vector register
+    /// (`preserve_all` on AArch64).
+    pub fn saved_registers(&self) -> Option<Vec<(RealReg, i32)>> {
+        let mut base = None;
+        let mut saved = Vec::new();
+        for (_, inst) in &self.unwind_info {
+            match *inst {
+                UnwindInst::DefineNewFrame {
+                    offset_downward_to_clobbers,
+                    ..
+                } => base = Some(offset_downward_to_clobbers),
+                UnwindInst::SaveReg {
+                    clobber_offset,
+                    reg,
+                } => saved.push((reg, clobber_offset as i32 - base? as i32)),
+                _ => {}
+            }
+        }
+        let count = self.frame_layout()?.saved_register_count;
+        (saved.len() == count).then_some(saved)
     }
 
     /// Get all debug tags, sorted by associated offset.
@@ -2404,6 +2447,8 @@ pub struct MachBufferFrameLayout {
     pub frame_to_fp_offset: u32,
     /// Offset from bottom of frame for each StackSlot,
     pub stackslots: SecondaryMap<ir::StackSlot, MachBufferStackSlot>,
+    /// How many of its callers' registers the function saves.
+    pub saved_register_count: usize,
 }
 
 /// Descriptor for a single stack slot in the compiled function.

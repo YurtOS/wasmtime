@@ -77,8 +77,9 @@ pub use crate::machinst::buffers::{MachBuffers, MachConstantRef, MachConstantsFi
 pub use crate::machinst::{
     CallInfo, CompiledCode, CompiledCodeStencil, FrameLayout, LabelOrOffset, MachBuffer,
     MachBufferDebugTagList, MachBufferFinalized, MachBufferFrameLayout, MachDebugTagPos, MachInst,
-    MachInstEmit, MachInstEmitState, MachLabel, RealReg, Reg, RegClass, RelocDistance,
-    TextSectionBuilder, VCodeConstant, VCodeConstantData, VCodeConstants, VCodeInst, Writable,
+    MachInstEmit, MachInstEmitState, MachLabel, MachSuspendSite, RealReg, Reg, RegClass,
+    RelocDistance, SuspendOp, SuspendOpKind, SuspendPlace, SuspendValue, TextSectionBuilder,
+    VCodeConstant, VCodeConstantData, VCodeConstants, VCodeInst, Writable,
 };
 
 mod alias_analysis;

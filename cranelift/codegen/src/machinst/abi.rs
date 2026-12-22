@@ -686,6 +686,9 @@ pub struct CallInfo<T> {
     pub try_call_info: Option<TryCallInfo>,
     /// Whether this call is patchable.
     pub patchable: bool,
+    /// The values that stay readable while the call runs, if a
+    /// `suspend_state` came before it.
+    pub suspend_state: Option<Box<SuspendState>>,
 }
 
 /// Out-of-line information present on `try_call` instructions only:
@@ -726,6 +729,7 @@ impl<T> CallInfo<T> {
             callee_pop_size: 0,
             try_call_info: None,
             patchable: false,
+            suspend_state: None,
         }
     }
 }
@@ -1236,6 +1240,8 @@ pub struct Callee<M: ABIMachineSpec> {
     /// name of the function to jump to when the stack-limit check fails,
     /// instead of trapping.
     stack_limit_handler: Option<ir::ExternalName>,
+    /// Whether to save every register the calling convention preserves.
+    save_preserved_registers: bool,
 
     _mach: PhantomData<M>,
 }
@@ -1415,6 +1421,7 @@ impl<M: ABIMachineSpec> Callee<M> {
             isa_flags: isa_flags.clone(),
             stack_limit,
             stack_limit_handler,
+            save_preserved_registers: f.save_preserved_registers,
             _mach: PhantomData,
         })
     }
@@ -2286,6 +2293,7 @@ impl<M: ABIMachineSpec> Callee<M> {
             callee_pop_size,
             try_call_info,
             patchable,
+            suspend_state: None,
         }
     }
 
@@ -2354,9 +2362,23 @@ impl<M: ABIMachineSpec> Callee<M> {
         &mut self,
         sigs: &SigSet,
         spillslots: usize,
-        clobbered: Vec<Writable<RealReg>>,
+        mut clobbered: Vec<Writable<RealReg>>,
         function_calls: FunctionCalls,
     ) -> CodegenResult<()> {
+        if self.save_preserved_registers {
+            // The target keeps those that its convention preserves. Those in
+            // `clobbered` that are not allocatable stay in it.
+            let env = self.machine_env();
+            let all = env.preferred_regs_by_class.iter();
+            clobbered.extend(
+                all.chain(&env.non_preferred_regs_by_class)
+                    .flat_map(|regs| regs.into_iter())
+                    .map(|preg| Writable::from_reg(RealReg::from(preg))),
+            );
+            clobbered.sort_unstable();
+            clobbered.dedup();
+        }
+
         // Ensure that spillslot indices are in-range.
         //
         // In theory, RA2 should return an error when using spillslot
@@ -2644,6 +2666,7 @@ impl<M: ABIMachineSpec> Callee<M> {
         MachBufferFrameLayout {
             frame_to_fp_offset,
             stackslots,
+            saved_register_count: self.frame_layout().clobbered_callee_saves.len(),
         }
     }
 }
