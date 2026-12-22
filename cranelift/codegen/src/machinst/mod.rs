@@ -283,6 +283,8 @@ pub mod abi;
 pub use abi::*;
 pub mod buffer;
 pub use buffer::*;
+pub mod suspend;
+pub use suspend::*;
 pub mod helpers;
 pub use helpers::*;
 pub mod valueregs;

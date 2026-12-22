@@ -207,6 +207,11 @@ pub struct FunctionStencil {
     /// ensure that a trap happens if the stack pointer goes below the
     /// threshold specified here.
     pub stack_limit: Option<ir::GlobalValue>,
+
+    /// Whether this function saves every register that its calling convention
+    /// preserves, also those it does not use. A reader of the stack then finds
+    /// the callers' registers in this function's frame.
+    pub save_preserved_registers: bool,
 }
 
 impl FunctionStencil {
@@ -220,6 +225,7 @@ impl FunctionStencil {
         self.srclocs.clear();
         self.debug_tags.clear();
         self.stack_limit = None;
+        self.save_preserved_registers = false;
     }
 
     /// Create a `ReplaceBuilder` that will replace `inst` with a new
@@ -419,6 +425,7 @@ impl Function {
                 layout: Layout::new(),
                 srclocs: SecondaryMap::new(),
                 stack_limit: None,
+                save_preserved_registers: false,
                 debug_tags: DebugTags::default(),
             },
             params: FunctionParameters::new(),

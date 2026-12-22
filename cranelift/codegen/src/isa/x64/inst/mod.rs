@@ -587,7 +587,8 @@ impl PrettyPrint for Inst {
                     .as_ref()
                     .map(|tci| pretty_print_try_call(tci))
                     .unwrap_or_default();
-                format!("{op} {:?}{try_call}", info.dest)
+                let suspend = pretty_print_suspend_state(&info.suspend_state);
+                format!("{op} {:?}{try_call}{suspend}", info.dest)
             }
 
             Inst::CallUnknown { info } => {
@@ -598,7 +599,8 @@ impl PrettyPrint for Inst {
                     .as_ref()
                     .map(|tci| pretty_print_try_call(tci))
                     .unwrap_or_default();
-                format!("{op} *{dest}{try_call}")
+                let suspend = pretty_print_suspend_state(&info.suspend_state);
+                format!("{op} *{dest}{try_call}{suspend}")
             }
 
             Inst::ReturnCallKnown { info } => {
@@ -995,8 +997,12 @@ fn x64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
                 clobbers,
                 dest,
                 try_call_info,
+                suspend_state,
                 ..
             } = &mut **info;
+            if let Some(suspend_state) = suspend_state {
+                suspend_state.collect_operands(collector);
+            }
             debug_assert_ne!(*dest, ExternalName::LibCall(LibCall::Probestack));
             for CallArgPair { vreg, preg } in uses {
                 collector.reg_fixed_use(vreg, *preg);
@@ -1021,8 +1027,12 @@ fn x64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
                 callee_conv,
                 dest,
                 try_call_info,
+                suspend_state,
                 ..
             } = &mut **info;
+            if let Some(suspend_state) = suspend_state {
+                suspend_state.collect_operands(collector);
+            }
             match dest {
                 RegMem::Reg { reg } if *callee_conv == CallConv::Winch => {
                     // TODO(https://github.com/bytecodealliance/regalloc2/issues/145):

@@ -434,6 +434,9 @@ pub(crate) fn emit(
             } else {
                 sink.add_call_site();
             }
+            if let Some(suspend_state) = &call_info.suspend_state {
+                sink.add_suspend_site(suspend_state, state.frame_layout());
+            }
 
             // Reclaim the outgoing argument area that was released by the
             // callee, to ensure that StackAMode values are always computed from
@@ -515,6 +518,9 @@ pub(crate) fn emit(
                 );
             } else {
                 sink.add_call_site();
+            }
+            if let Some(suspend_state) = &call_info.suspend_state {
+                sink.add_suspend_site(suspend_state, state.frame_layout());
             }
 
             // Reclaim the outgoing argument area that was released by the callee, to ensure that

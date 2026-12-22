@@ -1,0 +1,19 @@
+test cat
+
+function %f(i32, i64) fast {
+    save_preserved_registers
+    sig0 = () fast
+    fn0 = %g sig0
+
+block0(v0: i32, v1: i64):
+    suspend_state -3, v0, v1
+    call fn0()
+    suspend_state 0
+    call fn0()
+    return
+}
+; sameln: function %f(i32, i64) fast {
+; check:  save_preserved_registers
+; check:  suspend_state -3, v0, v1
+; nextln: call fn0()
+; nextln: suspend_state 0

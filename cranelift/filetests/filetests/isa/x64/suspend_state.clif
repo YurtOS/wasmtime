@@ -1,0 +1,378 @@
+test compile precise-output
+set opt_level=speed
+set preserve_frame_pointers=true
+target x86_64
+
+function %call(i64, i32, f64, f32, i8x16) -> i32 tail {
+    ;; Values in callee-saved registers and in slots, one per type.
+    fn0 = %f() tail
+block0(v0: i64, v1: i32, v2: f64, v3: f32, v4: i8x16):
+    suspend_state 1, v0, v1, v2, v3, v4
+    call fn0()
+    return v1
+}
+
+; VCode:
+;   pushq %rbp
+;   movq %rsp, %rbp
+;   subq $0x40, %rsp
+;   movq %rbx, 0x30(%rsp)
+;   movq %r14, 0x38(%rsp)
+; block0:
+;   movq %rdi, %rbx
+;   movq %rsi, %r14
+;   movdqu %xmm0, <offset:1>+(%rsp)
+;   movdqu %xmm1, <offset:1>+0x10(%rsp)
+;   movdqu %xmm2, <offset:1>+0x20(%rsp)
+;   load_ext_name %f+0, %rsi
+;   call    *%rsi; suspend_state 1 [p3i, p14i, stack0, stack2, stack4]
+;   movq %r14, %rax
+;   movq 0x30(%rsp), %rbx
+;   movq 0x38(%rsp), %r14
+;   addq $0x40, %rsp
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+;   subq $0x40, %rsp
+;   movq %rbx, 0x30(%rsp)
+;   movq %r14, 0x38(%rsp)
+; block1: ; offset 0x12
+;   movq %rdi, %rbx
+;   movq %rsi, %r14
+;   movdqu %xmm0, (%rsp)
+;   movdqu %xmm1, 0x10(%rsp)
+;   movdqu %xmm2, 0x20(%rsp)
+;   movabsq $0, %rsi ; reloc_external Abs8 %f 0
+;   callq *%rsi
+;   movq %r14, %rax
+;   movq 0x30(%rsp), %rbx
+;   movq 0x38(%rsp), %r14
+;   addq $0x40, %rsp
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+
+function %computed(i64) tail {
+    ;; Only what a value is computed from is kept, and a constant is not.
+    fn0 = %f() tail
+block0(v0: i64):
+    v9 = iconst.i64 16
+    v1 = iadd v0, v9
+    v2 = ireduce.i32 v1
+    v3 = iconst.i32 5
+    suspend_state 2, v0, v1, v2, v3
+    call fn0()
+    return
+}
+
+; VCode:
+;   pushq %rbp
+;   movq %rsp, %rbp
+;   subq $0x10, %rsp
+;   movq %rbx, (%rsp)
+; block0:
+;   movq %rdi, %rbx
+;   load_ext_name %f+0, %rdx
+;   call    *%rdx; suspend_state 2 [p3i]
+;   movq (%rsp), %rbx
+;   addq $0x10, %rsp
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+;   subq $0x10, %rsp
+;   movq %rbx, (%rsp)
+; block1: ; offset 0xc
+;   movq %rdi, %rbx
+;   movabsq $0, %rdx ; reloc_external Abs8 %f 0
+;   callq *%rdx
+;   movq (%rsp), %rbx
+;   addq $0x10, %rsp
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+
+function %merged_load(i64, i64) tail {
+    ;; The load is still merged into the addition behind the marker, where the
+    ;; target has such an instruction.
+    sig0 = (i64) tail
+block0(v0: i64, v1: i64):
+    v2 = load.i64 notrap aligned v0+8
+    suspend_state 3, v1
+    v3 = iadd v1, v2
+    call_indirect sig0, v0(v3)
+    return
+}
+
+; VCode:
+;   pushq %rbp
+;   movq %rsp, %rbp
+;   subq $0x10, %rsp
+;   movq %rbx, (%rsp)
+; block0:
+;   movq %rdi, %r8
+;   movq %rsi, %rdi
+;   addq 8(%r8), %rdi
+;   movq %rsi, %rbx
+;   movq %r8, %rsi
+;   call    *%rsi; suspend_state 3 [p3i]
+;   movq (%rsp), %rbx
+;   addq $0x10, %rsp
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+;   subq $0x10, %rsp
+;   movq %rbx, (%rsp)
+; block1: ; offset 0xc
+;   movq %rdi, %r8
+;   movq %rsi, %rdi
+;   addq 8(%r8), %rdi
+;   movq %rsi, %rbx
+;   movq %r8, %rsi
+;   callq *%rsi
+;   movq (%rsp), %rbx
+;   addq $0x10, %rsp
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+
+function %try_call(i64, i32) -> i32 tail {
+    ;; A `try_call` of a `tail` function preserves no register, so each value
+    ;; is in a slot.
+    sig0 = () tail
+    fn0 = %f() tail
+block0(v0: i64, v1: i32):
+    suspend_state 4, v0, v1
+    try_call fn0(), sig0, block1, [ default: block2 ]
+block1:
+    return v1
+block2:
+    v2 = iconst.i32 0
+    return v2
+}
+
+; VCode:
+;   pushq %rbp
+;   movq %rsp, %rbp
+;   subq $0x40, %rsp
+;   movq %rbx, 0x10(%rsp)
+;   movq %r12, 0x18(%rsp)
+;   movq %r13, 0x20(%rsp)
+;   movq %r14, 0x28(%rsp)
+;   movq %r15, 0x30(%rsp)
+; block0:
+;   movq %rdi, <offset:1>+(%rsp)
+;   movq %rsi, <offset:1>+8(%rsp)
+;   load_ext_name %f+0, %rdi
+;   call    *%rdi; jmp MachLabel(1); catch [default: MachLabel(2)]; suspend_state 4 [stack0, stack1]
+; block1:
+;   movq <offset:1>+8(%rsp), %rax
+;   movq 0x10(%rsp), %rbx
+;   movq 0x18(%rsp), %r12
+;   movq 0x20(%rsp), %r13
+;   movq 0x28(%rsp), %r14
+;   movq 0x30(%rsp), %r15
+;   addq $0x40, %rsp
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+; block2:
+;   uninit  %rax
+;   xorl %eax, %eax
+;   movq 0x10(%rsp), %rbx
+;   movq 0x18(%rsp), %r12
+;   movq 0x20(%rsp), %r13
+;   movq 0x28(%rsp), %r14
+;   movq 0x30(%rsp), %r15
+;   addq $0x40, %rsp
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+;   subq $0x40, %rsp
+;   movq %rbx, 0x10(%rsp)
+;   movq %r12, 0x18(%rsp)
+;   movq %r13, 0x20(%rsp)
+;   movq %r14, 0x28(%rsp)
+;   movq %r15, 0x30(%rsp)
+; block1: ; offset 0x21
+;   movq %rdi, (%rsp)
+;   movq %rsi, 8(%rsp)
+;   movabsq $0, %rdi ; reloc_external Abs8 %f 0
+;   callq *%rdi
+; block2: ; offset 0x36
+;   movq 8(%rsp), %rax
+;   movq 0x10(%rsp), %rbx
+;   movq 0x18(%rsp), %r12
+;   movq 0x20(%rsp), %r13
+;   movq 0x28(%rsp), %r14
+;   movq 0x30(%rsp), %r15
+;   addq $0x40, %rsp
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+; block3: ; offset 0x5d
+;   xorl %eax, %eax
+;   movq 0x10(%rsp), %rbx
+;   movq 0x18(%rsp), %r12
+;   movq 0x20(%rsp), %r13
+;   movq 0x28(%rsp), %r14
+;   movq 0x30(%rsp), %r15
+;   addq $0x40, %rsp
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+
+function %try_call_indirect(i64, i64) tail {
+    sig0 = () tail
+block0(v0: i64, v1: i64):
+    suspend_state 5, v1
+    try_call_indirect v0(), sig0, block1, [ default: block2 ]
+block1:
+    return
+block2:
+    return
+}
+
+; VCode:
+;   pushq %rbp
+;   movq %rsp, %rbp
+;   subq $0x40, %rsp
+;   movq %rbx, 0x10(%rsp)
+;   movq %r12, 0x18(%rsp)
+;   movq %r13, 0x20(%rsp)
+;   movq %r14, 0x28(%rsp)
+;   movq %r15, 0x30(%rsp)
+; block0:
+;   movq %rsi, <offset:1>+(%rsp)
+;   call    *%rdi; jmp MachLabel(1); catch [default: MachLabel(2)]; suspend_state 5 [stack0]
+; block1:
+;   movq 0x10(%rsp), %rbx
+;   movq 0x18(%rsp), %r12
+;   movq 0x20(%rsp), %r13
+;   movq 0x28(%rsp), %r14
+;   movq 0x30(%rsp), %r15
+;   addq $0x40, %rsp
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+; block2:
+;   movq 0x10(%rsp), %rbx
+;   movq 0x18(%rsp), %r12
+;   movq 0x20(%rsp), %r13
+;   movq 0x28(%rsp), %r14
+;   movq 0x30(%rsp), %r15
+;   addq $0x40, %rsp
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+;   subq $0x40, %rsp
+;   movq %rbx, 0x10(%rsp)
+;   movq %r12, 0x18(%rsp)
+;   movq %r13, 0x20(%rsp)
+;   movq %r14, 0x28(%rsp)
+;   movq %r15, 0x30(%rsp)
+; block1: ; offset 0x21
+;   movq %rsi, (%rsp)
+;   callq *%rdi
+; block2: ; offset 0x27
+;   movq 0x10(%rsp), %rbx
+;   movq 0x18(%rsp), %r12
+;   movq 0x20(%rsp), %r13
+;   movq 0x28(%rsp), %r14
+;   movq 0x30(%rsp), %r15
+;   addq $0x40, %rsp
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+; block3: ; offset 0x49
+;   movq 0x10(%rsp), %rbx
+;   movq 0x18(%rsp), %r12
+;   movq 0x20(%rsp), %r13
+;   movq 0x28(%rsp), %r14
+;   movq 0x30(%rsp), %r15
+;   addq $0x40, %rsp
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+
+function %save_preserved_registers(i64) tail {
+    ;; Nothing here uses a preserved register, but all are saved.
+    save_preserved_registers
+    sig0 = (i64) system_v
+block0(v0: i64):
+    v1 = get_frame_pointer.i64
+    call_indirect sig0, v0(v1)
+    return
+}
+
+; VCode:
+;   pushq %rbp
+;   movq %rsp, %rbp
+;   subq $0x30, %rsp
+;   movq %rbx, (%rsp)
+;   movq %r12, 8(%rsp)
+;   movq %r13, 0x10(%rsp)
+;   movq %r14, 0x18(%rsp)
+;   movq %r15, 0x20(%rsp)
+; block0:
+;   movq %rdi, %rsi
+;   movq    %rbp, %rdi
+;   call    *%rsi
+;   movq (%rsp), %rbx
+;   movq 8(%rsp), %r12
+;   movq 0x10(%rsp), %r13
+;   movq 0x18(%rsp), %r14
+;   movq 0x20(%rsp), %r15
+;   addq $0x30, %rsp
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+;
+; Disassembled:
+; block0: ; offset 0x0
+;   pushq %rbp
+;   movq %rsp, %rbp
+;   subq $0x30, %rsp
+;   movq %rbx, (%rsp)
+;   movq %r12, 8(%rsp)
+;   movq %r13, 0x10(%rsp)
+;   movq %r14, 0x18(%rsp)
+;   movq %r15, 0x20(%rsp)
+; block1: ; offset 0x20
+;   movq %rdi, %rsi
+;   movq %rbp, %rdi
+;   callq *%rsi
+;   movq (%rsp), %rbx
+;   movq 8(%rsp), %r12
+;   movq 0x10(%rsp), %r13
+;   movq 0x18(%rsp), %r14
+;   movq 0x20(%rsp), %r15
+;   addq $0x30, %rsp
+;   movq %rbp, %rsp
+;   popq %rbp
+;   retq
+

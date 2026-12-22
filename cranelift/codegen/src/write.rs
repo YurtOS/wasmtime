@@ -101,6 +101,11 @@ pub trait FuncWriter {
             self.write_entity_definition(w, func, AnyEntity::StackLimit, &limit)?;
         }
 
+        if func.save_preserved_registers {
+            any = true;
+            writeln!(w, "    save_preserved_registers")?;
+        }
+
         Ok(any)
     }
 
@@ -434,6 +439,13 @@ pub fn write_operands(w: &mut dyn Write, dfg: &DataFlowGraph, inst: Inst) -> fmt
             } else {
                 write!(w, " {}", DisplayValues(args.as_slice(pool)))
             }
+        }
+        SuspendState { imm, ref args, .. } => {
+            write!(w, " {imm}")?;
+            for arg in args.as_slice(pool) {
+                write!(w, ", {arg}")?;
+            }
+            Ok(())
         }
         NullAry { .. } => write!(w, " "),
         TernaryImm8 { imm, args, .. } => write!(w, " {}, {}, {}", args[0], args[1], imm),

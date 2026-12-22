@@ -3516,6 +3516,34 @@ pub(crate) fn define(
 
     ig.push(
         Inst::new(
+            "suspend_state",
+            r#"
+        Names the values that the next call must keep readable while it runs.
+
+        Emits no code. The next call in the block, which must be a `call`,
+        `call_indirect`, `try_call` or `try_call_indirect`, takes the values
+        as extra operands. So the register allocator keeps each in a register
+        that the call preserves or in a stack slot until the call returns. A
+        `try_call` of a `tail` function preserves no register.
+        `MachBufferFinalized::suspend_sites` reports where, under `tag`.
+
+        A value computed from one other value and constants is not kept: the
+        report has the other value and the operations.
+
+        A call with a marker is not inlined. Markers inside an inlined callee
+        come along, with their tags, so whoever inlines keeps tags unique.
+        "#,
+            &formats.suspend_state,
+        )
+        .operands_in(&[
+            Operand::new("tag", &imm.imm64).with_doc("reported with the values"),
+            Operand::new("vals", &entities.varargs).with_doc("values to keep"),
+        ])
+        .other_side_effects(),
+    );
+
+    ig.push(
+        Inst::new(
             "sequence_point",
             r#"
          A compiler barrier that acts as an immovable marker from IR input to machine-code output.

@@ -1514,6 +1514,11 @@ impl<'a> Parser<'a> {
                     self.parse_stack_limit_decl()
                         .and_then(|gv| ctx.add_stack_limit(gv, self.loc))
                 }
+                Some(Token::Identifier("save_preserved_registers")) => {
+                    self.consume();
+                    ctx.function.save_preserved_registers = true;
+                    Ok(())
+                }
                 Some(Token::AliasRegion(..)) => {
                     self.start_gathering_comments();
                     self.parse_alias_region_decl()
@@ -2770,6 +2775,18 @@ impl<'a> Parser<'a> {
                 let args = self.parse_value_list()?;
                 InstructionData::MultiAry {
                     opcode,
+                    args: args.into_value_list(&[], &mut ctx.function.dfg.value_lists),
+                }
+            }
+            InstructionFormat::SuspendState => {
+                let imm = self.match_imm64("expected the tag")?;
+                let mut args = VariableArgs::new();
+                while self.optional(Token::Comma) {
+                    args.push(self.match_value("expected a value to keep")?);
+                }
+                InstructionData::SuspendState {
+                    opcode,
+                    imm,
                     args: args.into_value_list(&[], &mut ctx.function.dfg.value_lists),
                 }
             }

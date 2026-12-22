@@ -975,6 +975,8 @@ static OPCODE_SIGNATURES: LazyLock<Vec<OpcodeSignature>> = LazyLock::new(|| {
                 (Opcode::AtomicLoad, _, &[I128]),
                 (Opcode::AtomicStore, &[I128, _], _),
                 (Opcode::SequencePoint),
+                // Needs a call right after it.
+                (Opcode::SuspendState),
             )
         })
         .filter(|(op, ..)| {
@@ -1008,6 +1010,7 @@ fn inserter_for_format(fmt: InstructionFormat) -> OpcodeInserter {
         InstructionFormat::StoreNoOffset => insert_load_store,
         InstructionFormat::Ternary => insert_opcode,
         InstructionFormat::TernaryImm8 => insert_ins_ext_lane,
+        InstructionFormat::SuspendState => todo!(),
         InstructionFormat::Trap => todo!(),
         InstructionFormat::Unary => insert_opcode,
         InstructionFormat::UnaryConst => insert_const,

@@ -565,6 +565,10 @@ impl<'a> Verifier<'a> {
             MultiAry { ref args, .. } => {
                 self.verify_value_list(inst, args, errors)?;
             }
+            SuspendState { ref args, .. } => {
+                self.verify_value_list(inst, args, errors)?;
+                self.verify_suspend_state(inst, args, errors)?;
+            }
             Jump { destination, .. } => {
                 self.verify_block(inst, destination.block(&self.func.dfg.value_lists), errors)?;
             }
@@ -769,6 +773,41 @@ impl<'a> Verifier<'a> {
         }
 
         Ok(())
+    }
+
+    /// A `suspend_state` belongs to the next call in its block, which must be
+    /// one that comes back.
+    fn verify_suspend_state(
+        &self,
+        inst: Inst,
+        args: &ValueList,
+        errors: &mut VerifierErrors,
+    ) -> VerifierStepResult {
+        for &value in args.as_slice(&self.func.dfg.value_lists) {
+            let ty = self.func.dfg.value_type(value);
+            if !crate::machinst::suspend::supported(ty) {
+                errors.report((
+                    inst,
+                    self.context(inst),
+                    format!("suspend_state cannot keep {value}, which has type {ty}"),
+                ));
+            }
+        }
+        let next = core::iter::successors(self.func.layout.next_inst(inst), |&next| {
+            self.func.layout.next_inst(next)
+        })
+        .map(|next| self.func.dfg.insts[next].opcode())
+        .find(|op| op.is_call() || *op == Opcode::SuspendState);
+        match next {
+            Some(
+                Opcode::Call | Opcode::CallIndirect | Opcode::TryCall | Opcode::TryCallIndirect,
+            ) => Ok(()),
+            _ => errors.nonfatal((
+                inst,
+                self.context(inst),
+                "suspend_state is not followed by a call that returns",
+            )),
+        }
     }
 
     fn verify_block(

@@ -3424,6 +3424,9 @@ impl MachInstEmit for Inst {
                 } else {
                     sink.add_call_site();
                 }
+                if let Some(suspend_state) = &info.suspend_state {
+                    sink.add_suspend_site(suspend_state, &state.frame_layout);
+                }
 
                 if info.callee_pop_size > 0 {
                     let callee_pop_size =
@@ -3474,6 +3477,9 @@ impl MachInstEmit for Inst {
                     );
                 } else {
                     sink.add_call_site();
+                }
+                if let Some(suspend_state) = &info.suspend_state {
+                    sink.add_suspend_site(suspend_state, &state.frame_layout);
                 }
 
                 if info.callee_pop_size > 0 {
