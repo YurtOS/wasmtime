@@ -216,6 +216,10 @@ define_tunables! {
         /// Whether `metadata.code.branch_hint` sections are parsed and used to
         /// mark cold blocks during compilation.
         pub branch_hinting: bool,
+
+        /// Whether Asyncified modules are compiled so that the frames of a
+        /// suspended guest can be copied.
+        pub yurt_copy_frames: bool,
     }
 
     pub struct ConfigTunables {
@@ -306,6 +310,7 @@ impl Tunables {
             metadata_for_internal_asserts: false,
             metadata_for_gc_heap_corruption: true,
             branch_hinting: false,
+            yurt_copy_frames: false,
             debug_symbols: true,
         }
     }

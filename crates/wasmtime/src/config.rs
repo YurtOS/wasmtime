@@ -2546,6 +2546,21 @@ impl Config {
         self
     }
 
+    /// Whether to compile Asyncified modules so that the frames of a suspended
+    /// guest can be copied instead of unwound.
+    ///
+    /// A module that exports one of Asyncify's functions must then have a
+    /// valid `yurt.asyncify-recipes` section. Other modules are not affected.
+    ///
+    /// Supported on x86-64 and AArch64 with Cranelift. Incomplete: an engine
+    /// with this setting cannot be created yet.
+    ///
+    /// The default value for this is `false`.
+    pub fn yurt_copy_frames(&mut self, enable: bool) -> &mut Self {
+        self.tunables.yurt_copy_frames = Some(enable);
+        self
+    }
+
     /// Returns the set of features that the currently selected compiler backend
     /// does not support at all and may panic on.
     ///
@@ -2909,6 +2924,14 @@ impl Config {
             tunables.inlining = Inlining::No;
         }
 
+        // A copied frame stands for one Wasm function.
+        if self.tunables.yurt_copy_frames == Some(true) {
+            if self.tunables.inlining.is_some_and(|i| i != Inlining::No) {
+                bail!("cannot enable compiler inlining when frames are copied");
+            }
+            tunables.inlining = Inlining::No;
+        }
+
         self.tunables.configure(&mut tunables);
 
         // Debuggers set watchpoints through linear memories' shadows.
@@ -3075,6 +3098,22 @@ impl Config {
                     tunables.gc_heap_may_move,
                 );
             }
+        }
+
+        if tunables.yurt_copy_frames {
+            let target = self.compiler_target().architecture;
+            ensure!(
+                matches!(
+                    target,
+                    target_lexicon::Architecture::X86_64 | target_lexicon::Architecture::Aarch64(_)
+                ),
+                "copying frames is not supported on {target}"
+            );
+            ensure!(
+                !tunables.winch_callable,
+                "copying frames is not supported with Winch"
+            );
+            bail!("copying frames is not complete in this version");
         }
 
         if tunables.debug_native && !tunables.debug_symbols {

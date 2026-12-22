@@ -3352,6 +3352,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
+
+[[package]]
 name = "safetensors"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4824,6 +4830,7 @@ dependencies = [
  "object 0.40.0",
  "postcard",
  "rustc-demangle",
+ "ruzstd",
  "semver",
  "serde",
  "serde_derive",
@@ -4836,6 +4843,7 @@ dependencies = [
  "wasmtime-internal-component-util",
  "wasmtime-internal-core",
  "wat",
+ "zstd 0.14.3",
 ]
 
 [[package]]

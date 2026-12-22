@@ -318,6 +318,7 @@ impl Metadata<'_> {
             rr,
             asan_stack_switching,
             memory_watchpoints,
+            yurt_copy_frames,
 
             // This doesn't affect compilation, it's just a runtime setting.
             memory_reservation_for_growth: _,
@@ -436,6 +437,11 @@ impl Metadata<'_> {
             memory_watchpoints,
             other.memory_watchpoints,
             "memory watchpoint support",
+        )?;
+        Self::check_bool(
+            yurt_copy_frames,
+            other.yurt_copy_frames,
+            "copying of suspended frames",
         )?;
         Self::check_inlining(inlining, other.inlining)?;
         Self::check_int(
