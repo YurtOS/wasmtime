@@ -505,6 +505,12 @@ macro_rules! for_each_vm_type {
                 /// store's activations in the current thread's TLS list to
                 /// detect activations on another thread's stack.
                 pub activation_count: UnsafeCell<usize>,
+
+                /// How many times the host has entered Wasm in this store and
+                /// not left it yet, on any thread. Only the host uses it. It
+                /// counts those on suspended fibers too, unlike
+                /// `activation_count`.
+                pub yurt_entries: UnsafeCell<usize>,
             }
 
             /// JIT-visible representation of the store's current thread for the component

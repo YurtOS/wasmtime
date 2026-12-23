@@ -247,7 +247,6 @@ impl Compiler {
             // The values that suspended frames keep in registers are then in
             // this frame, and not in one of the host.
             func.save_preserved_registers = true;
-            compiler.cx.yurt_calls = Some(Default::default());
         }
         let (mut builder, block0) = compiler.builder(func);
 
@@ -2025,10 +2024,14 @@ impl FunctionCompiler<'_> {
         let mut compiled_code = compilation_result?;
 
         let mut yurt_suspend = None;
+        let target = isa.triple().architecture;
+        let codegen_error = |error| CompileError::Codegen(format!("{error:?}"));
+        if context.func.save_preserved_registers {
+            yurt_suspend::check_trampoline(&compiled_code.buffer, target).map_err(codegen_error)?;
+        }
         if let Some(calls) = self.cx.yurt_calls.take() {
-            let target = isa.triple().architecture;
             let metadata = yurt_suspend::metadata(&compiled_code.buffer, target, &calls)
-                .map_err(|error| CompileError::Codegen(format!("{error:?}")))?;
+                .map_err(codegen_error)?;
             yurt_suspend = Some(metadata);
             compiled_code.buffer.clear_suspend_sites();
         }
@@ -2062,7 +2065,8 @@ impl FunctionCompiler<'_> {
             );
         }
 
-        if isa.flags().unwind_info() {
+        // `Config::yurt_copy_frames` turns the flag on for `yurt_suspend` alone.
+        if isa.flags().unwind_info() && !self.compiler.tunables.yurt_copy_frames {
             let unwind = compiled_code
                 .create_unwind_info(isa)
                 .map_err(|error| CompileError::Codegen(pretty_error(&context.func, error)))?;

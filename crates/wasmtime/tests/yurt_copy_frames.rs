@@ -8,33 +8,17 @@
 
 use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 use std::collections::BTreeMap;
+use std::mem;
+use std::sync::{Mutex, mpsc::Receiver, mpsc::channel};
+use std::time::Duration;
 use target_lexicon::HOST;
 use wasmtime::*;
 use wasmtime_environ::obj::ELF_WASMTIME_YURT_SUSPEND;
-use wasmtime_environ::yurt_suspend::{Op, OpKind, Place, Register, Table, Type};
+use wasmtime_environ::yurt_suspend::{Op, OpKind, Place, Table, Type};
 
-const GUEST: &str = include_str!("yurt_copy_frames/guest.wat");
-
-/// The guest, but `direct` makes its call with an exception handler.
-fn with_handler() -> String {
-    GUEST.replacen(
-        "call $leaf\n",
-        "try_table (type $step) (catch_all 0) call $leaf end\n",
-        1,
-    )
-}
-
-fn config(copy_frames: bool) -> Config {
-    let mut config = Config::new();
-    config.compiler_inlining(Inlining::No);
-    config.yurt_copy_frames(copy_frames);
-    config
-}
-
-/// The engine that can copy frames, and one that runs the module as it is.
-fn engines() -> [Engine; 2] {
-    [true, false].map(|on| Engine::new(&config(on)).unwrap())
-}
+#[path = "yurt_copy_frames/harness.rs"]
+mod harness;
+use harness::*;
 
 #[track_caller]
 fn refused(config: &Config, reason: &str) {
@@ -52,13 +36,27 @@ fn settings() {
     config.compiler_inlining(Inlining::No);
     Engine::new(&config).unwrap();
 
-    config.native_unwind_info(false);
-    refused(&config, "`native_unwind_info` cannot be disabled");
     config.native_unwind_info(true);
+    refused(&config, "no native unwind information");
+    config.native_unwind_info(false);
+    let engine = Engine::new(&config).unwrap();
+    assert_eq!(engine.get_native_unwind_info(), Some(false));
 
     config.guest_debug(true);
     refused(&config, "not supported with guest debugging");
     config.guest_debug(false);
+
+    config.rr(Some(RrConfig::Recording));
+    if cfg!(feature = "rr") {
+        refused(&config, "not supported with recording or replaying");
+    }
+    config.rr(None);
+
+    config.wasm_stack_switching(true);
+    if Engine::new(&Config::new().wasm_stack_switching(true)).is_ok() {
+        refused(&config, "not supported with stack switching");
+    }
+    config.wasm_stack_switching(false);
 
     if cfg!(feature = "winch") {
         config.strategy(Strategy::Winch);
@@ -66,137 +64,54 @@ fn settings() {
         config.strategy(Strategy::Cranelift);
     }
 
+    config.target("x86_64-pc-windows-msvc").unwrap();
+    refused(&config, "not supported on Windows");
     config.target("riscv64gc-unknown-linux-gnu").unwrap();
     refused(&config, "not supported on riscv64");
 }
 
-/// Where the guest keeps what it saves.
-const DATA: i32 = 1024;
+/// Copies at every pause, and checks that each continuation is the one of a
+/// real unwind and gives the same result, whoever rewinds it.
+fn copies([module, stock]: &[Module; 2]) {
+    for (name, pauses, dead) in CALLS {
+        let expected = Guest::new(stock).call(name, 5).unwrap();
+        for pause in 0..pauses {
+            let unwound = Guest::new(stock).suspend(name, 5, pause);
+            let dead = dead[pause as usize];
+            let mut guest = Guest::new(module);
+            let bytes = guest.copy(name, 5, pause, usize::MAX).unwrap();
+            assert!(same(&bytes, &unwound, dead), "{name} at {pause}: {bytes:?}");
+            // The guest can be used after that.
+            assert_eq!(guest.call(name, 5).unwrap(), expected);
 
-#[derive(Default)]
-struct State {
-    /// The instances that suspend together.
-    guests: Vec<Instance>,
-    /// How many calls of `pause` return before one suspends the guest.
-    pauses: Option<u32>,
-    rewinding: bool,
-}
+            let suspended = unwound.with_frames(&bytes);
+            for module in [module, stock] {
+                let result = Guest::new(module).resume(name, &suspended).unwrap();
+                assert_eq!(result, expected, "{name} at {pause}");
+            }
 
-struct Guest {
-    store: Store<State>,
-}
-
-/// The memories of a suspended guest.
-struct Suspended(Vec<Vec<u8>>);
-
-fn pause(mut caller: Caller<'_, State>, x: i32) -> Result<i32> {
-    let guests = caller.data().guests.clone();
-    let state = caller.data_mut();
-    if state.rewinding {
-        state.rewinding = false;
-        for guest in guests {
-            control(&mut caller, guest, "asyncify_stop_rewind", None)?;
+            // The rebuilt frames are suspended again, at this pause and the
+            // next ones. Zeros were restored for what nothing reads.
+            for again in pause..pauses {
+                let mut guest = Guest::new(module);
+                guest.start_rewind(&suspended);
+                let bytes = guest.copy(name, -1, again - pause, usize::MAX).unwrap();
+                let unwound = Guest::new(stock).suspend(name, 5, again);
+                let dead = CALLS.iter().find(|call| call.0 == name).unwrap().2;
+                assert!(same(&bytes, &unwound, dead[again as usize]));
+                let mut guest = Guest::new(stock);
+                guest.start_rewind(&suspended);
+                let unwound = guest.suspend(name, -1, again - pause);
+                assert!(same(&bytes, &unwound, dead[again as usize]));
+            }
         }
-    } else if state.pauses == Some(0) {
-        for guest in guests {
-            control(&mut caller, guest, "asyncify_start_unwind", Some(DATA))?;
-        }
-    } else if let Some(pauses) = &mut state.pauses {
-        *pauses -= 1;
-    }
-    Ok(x)
-}
-
-fn control(
-    mut store: impl AsContextMut,
-    guest: Instance,
-    name: &str,
-    data: Option<i32>,
-) -> Result<()> {
-    let function = guest.get_func(&mut store, name).unwrap();
-    let data: Vec<_> = data.into_iter().map(Val::I32).collect();
-    function.call(store, &data, &mut [])
-}
-
-impl Guest {
-    /// The first of two instances calls `leaf` of the second as its `next`.
-    fn new(module: &Module) -> Self {
-        let mut store = Store::new(module.engine(), State::default());
-        let pause = Func::wrap(&mut store, pause);
-        let none = Func::wrap(&mut store, |_: i32| -> Result<i32> { bail!("no next") });
-        let second = Instance::new(&mut store, module, &[pause.into(), none.into()]).unwrap();
-        let next = second.get_func(&mut store, "leaf").unwrap();
-        let first = Instance::new(&mut store, module, &[pause.into(), next.into()]).unwrap();
-        let mut guest = Guest { store };
-        for instance in [first, second] {
-            guest.store.data_mut().guests.push(instance);
-            let memory = guest.memory(instance);
-            let area = [DATA + 8, DATA + 1024].map(i32::to_le_bytes).concat();
-            memory
-                .write(&mut guest.store, DATA as usize, &area)
-                .unwrap();
-        }
-        guest
-    }
-
-    fn memory(&mut self, instance: Instance) -> Memory {
-        instance.get_memory(&mut self.store, "memory").unwrap()
-    }
-
-    fn call(&mut self, name: &str, x: i32) -> Result<i32> {
-        let guest = self.store.data().guests[0];
-        let function = guest.get_typed_func::<i32, i32>(&mut self.store, name)?;
-        function.call(&mut self.store, x)
-    }
-
-    /// Unwinds at the `pauses`th pause of a call, which must get that far.
-    fn suspend(mut self, name: &str, x: i32, pauses: u32) -> Suspended {
-        self.store.data_mut().pauses = Some(pauses);
-        self.call(name, x).unwrap();
-        assert_eq!(self.store.data().pauses, Some(0));
-        let guests = self.store.data().guests.clone();
-        let memories = guests.into_iter().map(|guest| {
-            control(&mut self.store, guest, "asyncify_stop_unwind", None).unwrap();
-            self.memory(guest).data(&self.store).to_vec()
-        });
-        Suspended(memories.collect())
-    }
-
-    /// Continues what another guest was doing.
-    fn resume(&mut self, name: &str, suspended: &Suspended) -> Result<i32> {
-        self.start_rewind(suspended);
-        // Any argument will do: the function restores its own.
-        let result = self.call(name, -1)?;
-        assert!(!self.store.data().rewinding);
-        // Every frame of the continuation was read.
-        for guest in self.store.data().guests.clone() {
-            let memory = self.memory(guest);
-            let mut cursor = [0; 4];
-            memory.read(&self.store, DATA as usize, &mut cursor)?;
-            assert_eq!(i32::from_le_bytes(cursor), DATA + 8);
-        }
-        Ok(result)
-    }
-
-    fn start_rewind(&mut self, suspended: &Suspended) {
-        let guests = self.store.data().guests.clone();
-        for (guest, bytes) in guests.into_iter().zip(&suspended.0) {
-            let memory = self.memory(guest);
-            memory.write(&mut self.store, 0, bytes).unwrap();
-            control(&mut self.store, guest, "asyncify_start_rewind", Some(DATA)).unwrap();
-            let state = guest.get_typed_func::<(), i32>(&mut self.store, "asyncify_get_state");
-            assert_eq!(state.unwrap().call(&mut self.store, ()).unwrap(), 2);
-        }
-        self.store.data_mut().rewinding = true;
     }
 }
 
-fn modules() -> [Module; 2] {
-    modules_of(GUEST)
-}
-
-fn modules_of(wat: &str) -> [Module; 2] {
-    engines().map(|engine| Module::new(&engine, wat).unwrap())
+#[test]
+fn copied_frames_are_those_of_an_unwind() {
+    copies(&modules());
+    copies(&modules_of(&with_handler()));
 }
 
 #[test]
@@ -449,6 +364,395 @@ fn with_records(wat: &str, first: u8, functions: &[(u32, usize, &[u8])]) -> Vec<
     wasm
 }
 
+/// What a host function got at each of its calls, and what the other one does.
+#[derive(Default)]
+struct Copies {
+    limit: usize,
+    results: Vec<Result<Vec<u8>, CopyRefusal>>,
+    back: Option<fn(Caller<'_, Copies>) -> Result<()>>,
+}
+
+impl Copies {
+    fn copy(mut caller: Caller<'_, Copies>) {
+        let result = caller.yurt_copy_frames(caller.data().limit);
+        caller.data_mut().results.push(result);
+    }
+}
+
+fn refusals() -> (Store<Copies>, Instance) {
+    let (mut store, module, imports) = refusals_with(|store| Func::wrap(store, Copies::copy));
+    let instance = Instance::new(&mut store, &module, &imports).unwrap();
+    (store, instance)
+}
+
+fn refusals_with(
+    copy: impl FnOnce(&mut Store<Copies>) -> Func,
+) -> (Store<Copies>, Module, [Extern; 2]) {
+    let wat = r#"(module
+        (import "host" "copy" (func $copy))
+        (import "host" "back" (func $back))
+        (controls)
+        (export "copy" (func $copy))
+        (func $good (export "good") (call $copy))
+        (func (export "second call") (call $back) (call $copy))
+        (func (export "no records") (call $good))
+        (func (export "back") (call $back)))"#;
+    // Functions 6, 7 and 9 have a record, each of the first call.
+    let record = |function, calls| [function, calls, 1, 0, 1, 0x41, 0, 4];
+    let records = [&[3][..], &record(6, 1), &record(7, 2), &record(9, 1)].concat();
+    let wasm = with_records(wat, 2, &[(0, records.len(), &records)]);
+    let module = Module::new(&engines()[0], wasm).unwrap();
+    let limit = 4;
+    let mut store = Store::new(
+        module.engine(),
+        Copies {
+            limit,
+            ..Default::default()
+        },
+    );
+    let copy = copy(&mut store);
+    let back = Func::wrap(&mut store, |mut caller: Caller<'_, Copies>| {
+        match caller.data_mut().back.take() {
+            Some(back) => back(caller),
+            None => Ok(()),
+        }
+    });
+    (store, module, [copy.into(), back.into()])
+}
+
+#[test]
+fn copying_is_refused() {
+    let (mut store, instance) = refusals();
+    let mut check = |name: &str, back, expected: Result<&[u8], CopyRefusal>| {
+        store.data_mut().back = back;
+        let call = |store: &mut Store<Copies>, name: &str| {
+            let function = instance.get_func(&mut *store, name).unwrap();
+            function.call(&mut *store, &[], &mut []).unwrap();
+            store.data_mut().results.pop().unwrap()
+        };
+        let result = call(&mut store, name);
+        assert_eq!(result.as_deref(), expected.as_ref().copied(), "{name}");
+        assert!(store.data().results.is_empty());
+        // The guest ran on, and the next copy succeeds.
+        assert_eq!(call(&mut store, "good"), Ok(vec![0; 4]));
+    };
+    check("good", None, Ok(&[0; 4]));
+    let unrecorded = CopyRefusal::UnrecordedCall { function: 7 };
+    check("second call", None, Err(unrecorded));
+    let no_records = CopyRefusal::NoRecords { function: 8 };
+    check("no records", None, Err(no_records));
+    check("copy", None, Err(CopyRefusal::NoGuest));
+
+    // The host function that a guest called calls one that copies, or a guest.
+    fn call(mut caller: Caller<'_, Copies>, name: &str) -> Result<()> {
+        let function = caller.get_export(name).unwrap().into_func().unwrap();
+        function.call(&mut caller, &[], &mut [])
+    }
+    let nested = Err(CopyRefusal::NestedEntry);
+    check("back", Some(|caller| call(caller, "copy")), nested);
+    check("back", Some(|caller| call(caller, "good")), nested);
+    let other: fn(Caller<'_, Copies>) -> Result<()> = |mut caller| {
+        let (mut store, instance) = refusals();
+        let good = instance.get_func(&mut store, "good").unwrap();
+        good.call(&mut store, &[], &mut [])?;
+        let results = mem::take(&mut store.data_mut().results);
+        caller.data_mut().results = results;
+        Ok(())
+    };
+    check("back", Some(other), Err(CopyRefusal::OtherStore));
+
+    store.data_mut().limit = 3;
+    let good = instance.get_func(&mut store, "good").unwrap();
+    good.call(&mut store, &[], &mut []).unwrap();
+    assert_eq!(store.data().results, [Err(CopyRefusal::TooLarge)]);
+}
+
+/// The activations on a stack are known to its own thread only, so the copy
+/// cannot see from another one that the guest was entered twice.
+#[test]
+fn another_thread_is_refused() {
+    let (mut store, module, imports) = refusals_with(|store| {
+        Func::wrap(store, |caller: Caller<'_, Copies>| {
+            std::thread::scope(|scope| scope.spawn(|| Copies::copy(caller)).join().unwrap());
+        })
+    });
+    let instance = Instance::new(&mut store, &module, &imports).unwrap();
+    for name in ["back", "good"] {
+        store.data_mut().back = Some(|mut caller| {
+            let good = caller.get_export("good").unwrap().into_func().unwrap();
+            good.call(&mut caller, &[], &mut [])
+        });
+        let function = instance.get_func(&mut store, name).unwrap();
+        function.call(&mut store, &[], &mut []).unwrap();
+        let results = mem::take(&mut store.data_mut().results);
+        assert_eq!(results, [Err(CopyRefusal::OtherThread)], "{name}");
+    }
+}
+
+fn stack() -> usize {
+    let here = 0;
+    core::ptr::from_ref(core::hint::black_box(&here)).addr()
+}
+
+/// Waits for the other thread. The two use each other's `Caller`, so if one
+/// fails, neither may go on, and not unwind either.
+fn receive<T>(from: &Receiver<T>) -> T {
+    from.recv_timeout(Duration::from_secs(60))
+        .unwrap_or_else(|error| {
+            eprintln!("the other thread: {error}");
+            std::process::abort()
+        })
+}
+
+/// Runs it on a new thread. The guest keeps the stack limit of its first entry,
+/// so its second one, on the calling thread, needs a higher stack.
+fn on_a_stack_below(above: usize, tries: usize, run: Box<dyn FnOnce() + Send + '_>) {
+    if stack() < above {
+        return run();
+    }
+    assert!(tries > 0, "no thread has a lower stack");
+    std::thread::scope(|scope| {
+        scope.spawn(|| on_a_stack_below(above, tries - 1, run));
+    });
+}
+
+/// The host function that a guest called calls another one, which gives its
+/// `Caller` to a thread that enters the guest. Nothing on that thread, and no
+/// exit from the guest, shows the frames of the first one.
+#[test]
+fn a_guest_that_another_thread_entered_first_is_refused() {
+    let (send_outer, outer) = channel::<usize>();
+    let (send_good, good) = channel::<Func>();
+    let (send_left, left) = channel::<()>();
+    let left = Mutex::new(left);
+    let first = move || {
+        let (mut store, module, mut imports) =
+            refusals_with(|store| Func::wrap(store, Copies::copy));
+        let lends = Func::wrap(&mut store, move |mut caller: Caller<'_, Copies>| {
+            send_outer.send(&raw mut caller as usize).unwrap();
+            receive(&left.lock().unwrap());
+        });
+        let back = Func::wrap(&mut store, move |mut caller: Caller<'_, Copies>| {
+            let good = caller.get_export("good").unwrap().into_func().unwrap();
+            send_good.send(good).unwrap();
+            lends.call(&mut caller, &[], &mut []).unwrap();
+        });
+        imports[1] = back.into();
+        let instance = Instance::new(&mut store, &module, &imports).unwrap();
+        let back = instance.get_func(&mut store, "back").unwrap();
+        back.call(&mut store, &[], &mut []).unwrap();
+        assert_eq!(store.data().results, [Err(CopyRefusal::OtherThread)]);
+    };
+    let above = stack();
+    std::thread::scope(|scope| {
+        scope.spawn(move || on_a_stack_below(above, 100, Box::new(first)));
+        let caller = receive(&outer);
+        // Safety: the other thread waits.
+        let caller = unsafe { &mut *(caller as *mut Caller<'_, Copies>) };
+        receive(&good).call(caller, &[], &mut []).unwrap();
+        send_left.send(()).unwrap();
+    });
+}
+
+/// The thread that copies has entered the guest, but another one did so last.
+#[test]
+fn a_thread_that_did_not_enter_last_is_refused() {
+    // Each sends the address of its `Caller`, and waits while the other has it.
+    let (send_outer, outer) = channel::<usize>();
+    let (send_inner, inner) = channel::<usize>();
+    let (send_copied, copied) = channel::<()>();
+    let (send_left, left) = channel::<()>();
+    let (inner, copied, left) = (Mutex::new(inner), Mutex::new(copied), Mutex::new(left));
+    let first = move || {
+        let (mut store, module, mut imports) = refusals_with(|store| {
+            Func::wrap(store, move |mut caller: Caller<'_, Copies>| {
+                send_inner.send(&raw mut caller as usize).unwrap();
+                receive(&copied.lock().unwrap());
+            })
+        });
+        let back = Func::wrap(&mut store, move |mut caller: Caller<'_, Copies>| {
+            send_outer.send(&raw mut caller as usize).unwrap();
+            let inner = receive(&inner.lock().unwrap());
+            // Safety: the other thread waits.
+            let inner = unsafe { &mut *(inner as *mut Caller<'_, Copies>) };
+            let result = inner.yurt_copy_frames(4);
+            inner.data_mut().results.push(result);
+            send_copied.send(()).unwrap();
+            receive(&left.lock().unwrap());
+        });
+        imports[1] = back.into();
+        let instance = Instance::new(&mut store, &module, &imports).unwrap();
+        let back = instance.get_func(&mut store, "back").unwrap();
+        back.call(&mut store, &[], &mut []).unwrap();
+        assert_eq!(store.data().results, [Err(CopyRefusal::OtherThread)]);
+    };
+    let above = stack();
+    std::thread::scope(|scope| {
+        scope.spawn(move || on_a_stack_below(above, 100, Box::new(first)));
+        let caller = receive(&outer);
+        // Safety: the other thread waits.
+        let caller = unsafe { &mut *(caller as *mut Caller<'_, Copies>) };
+        let good = caller.get_export("good").unwrap().into_func().unwrap();
+        good.call(caller, &[], &mut []).unwrap();
+        send_left.send(()).unwrap();
+    });
+}
+
+/// Nothing can continue the start function of a module.
+#[test]
+fn a_start_function_is_refused() {
+    // The start function calls the host, with a record and without one, or is
+    // the host's.
+    let recorded = r#"(module
+        (import "host" "copy" (func $copy))
+        (controls)
+        (func $start (call $copy))
+        (start $start))"#;
+    let record = [1, 5, 1, 1, 0, 1, 0x41, 0, 4];
+    let recorded = with_records(recorded, 1, &[(0, record.len(), &record)]);
+    let unrecorded = r#"(module
+        (import "host" "copy" (func $copy))
+        (func $start (call $copy))
+        (start $start))"#;
+    let host = r#"(module (import "host" "copy" (func $copy)) (start $copy))"#;
+    let engine = &engines()[0];
+    for (wasm, expected) in [
+        (&recorded[..], CopyRefusal::StartFunction),
+        (
+            unrecorded.as_bytes(),
+            CopyRefusal::NoRecords { function: 1 },
+        ),
+        (host.as_bytes(), CopyRefusal::StartFunction),
+    ] {
+        let module = Module::new(engine, wasm).unwrap();
+        let limit = 100;
+        let mut store = Store::new(
+            engine,
+            Copies {
+                limit,
+                ..Default::default()
+            },
+        );
+        let copy = Func::wrap(&mut store, Copies::copy);
+        Instance::new(&mut store, &module, &[copy.into()]).unwrap();
+        assert_eq!(store.data().results, [Err(expected)]);
+    }
+}
+
+/// Two guests on fibers of one thread, each of which is left while its host
+/// function waits.
+#[tokio::test]
+#[cfg(feature = "async")]
+async fn fibers() {
+    async fn run(name: &str, expected: Result<Vec<u8>, CopyRefusal>) {
+        let (mut store, module, imports) = refusals_with(|store| {
+            Func::wrap_async(store, |caller: Caller<'_, Copies>, (): ()| {
+                Box::new(async move {
+                    tokio::task::yield_now().await;
+                    Copies::copy(caller);
+                    tokio::task::yield_now().await;
+                })
+            })
+        });
+        let instance = Instance::new_async(&mut store, &module, &imports).await;
+        let function = instance.unwrap().get_func(&mut store, name).unwrap();
+        for _ in 0..3 {
+            function.call_async(&mut store, &[], &mut []).await.unwrap();
+        }
+        assert_eq!(store.data().results, vec![expected; 3]);
+    }
+    let refused = CopyRefusal::NoRecords { function: 8 };
+    tokio::join!(
+        run("good", Ok(vec![0; 4])),
+        run("no records", Err(refused)),
+        run("good", Ok(vec![0; 4])),
+    );
+}
+
+/// A module that is not Asyncified is between two guests that are.
+#[test]
+fn an_ordinary_module_is_refused() {
+    let [module, _] = modules();
+    let ordinary = Module::new(module.engine(), ORDINARY).unwrap();
+    let refusal = between(&module, &ordinary).copy("imported", 5, 0, usize::MAX);
+    assert_eq!(refusal, Err(CopyRefusal::NoRecords { function: 1 }));
+}
+
+/// The module between them made a tail call and has no frame. Then nobody sees
+/// that it was there, but a rewind that gets to it does not run it.
+#[test]
+fn a_hidden_function_does_not_rewind() {
+    let [module, stock] = modules();
+    let wat = r#"(module
+        (import "guest" "leaf" (func $leaf (param i32) (result i32)))
+        (func (export "g") (param i32) (result i32)
+            (return_call $leaf (local.get 0))))"#;
+    let hidden = Module::new(module.engine(), wat).unwrap();
+    let mut guest = between(&module, &hidden);
+    let copied = guest.copy("imported", 5, 0, usize::MAX).unwrap();
+    let unwound = Guest::new(&stock).suspend("imported", 5, 0);
+    assert!(same(&copied, &unwound, &[24]));
+    let result = between(&module, &hidden).resume("imported", &unwound.with_frames(&copied));
+    no_stock_form(result, &["imported"]);
+}
+
+/// The host calls the function that makes the tail call. A rewind would run it
+/// from its start.
+#[test]
+fn a_hidden_function_at_the_entry_is_refused() {
+    let wat = r#"(module
+        (import "guest" "f" (func $f))
+        (func (export "f") (return_call $f)))"#;
+    let (mut store, instance) = refusals();
+    let hidden = Module::new(store.engine(), wat).unwrap();
+    // It calls the host's function, and one with a record.
+    for name in ["copy", "good"] {
+        let callee = instance.get_func(&mut store, name).unwrap();
+        let outer = Instance::new(&mut store, &hidden, &[callee.into()]).unwrap();
+        let function = outer.get_typed_func::<(), ()>(&mut store, "f").unwrap();
+        function.call(&mut store, ()).unwrap();
+        let results = std::mem::take(&mut store.data_mut().results);
+        assert_eq!(
+            results,
+            [Err(CopyRefusal::NoRecords { function: 1 })],
+            "{name}"
+        );
+    }
+}
+
+/// A guest whose first instance calls the second through `ordinary`.
+fn between(module: &Module, ordinary: &Module) -> Guest {
+    let mut guest = Guest::new(module);
+    let second = guest.store.data().guests[1];
+    let leaf = second.get_func(&mut guest.store, "leaf").unwrap();
+    let ordinary = Instance::new(&mut guest.store, ordinary, &[leaf.into()]).unwrap();
+    let between = ordinary.get_func(&mut guest.store, "g").unwrap();
+    let pause = Func::wrap(&mut guest.store, pause);
+    let imports = [pause.into(), between.into()];
+    let first = Instance::new(&mut guest.store, module, &imports).unwrap();
+    guest.store.data_mut().guests[0] = first;
+    guest
+}
+
+#[test]
+fn every_byte_counts() {
+    let [module, stock] = modules();
+    let frames = Guest::new(&stock).suspend("run", 5, 0).frames().len();
+    let mut guest = Guest::new(&module);
+    for limit in 0..frames {
+        let copied = guest.copy("run", 5, 0, limit);
+        assert_eq!(copied, Err(CopyRefusal::TooLarge), "{limit}");
+    }
+    assert_eq!(guest.copy("run", 5, 0, frames).unwrap().len(), frames);
+}
+
+#[test]
+#[should_panic(expected = "is not enabled")]
+fn the_setting_is_needed() {
+    let [_, stock] = modules();
+    let _ = Guest::new(&stock).copy("leaf", 5, 0, usize::MAX);
+}
+
 /// The result of a call survives a collection.
 #[test]
 #[cfg(feature = "gc-drc")]
@@ -562,6 +866,8 @@ fn compile(wat: &str, copy_frames: bool) -> (BTreeMap<String, Vec<u8>>, Option<V
         let code = &text[start..start + symbol.size() as usize];
         (symbol.name().unwrap().to_string(), code.to_vec())
     });
+    // Registering this is slow, and nothing that copies frames reads it.
+    assert_ne!(elf.section_by_name(".eh_frame").is_some(), copy_frames);
     let section = elf.section_by_name(ELF_WASMTIME_YURT_SUSPEND);
     let section = section.map(|section| section.data().unwrap().to_vec());
     (functions.collect(), section)
@@ -571,42 +877,6 @@ const ORDINARY: &str = r#"(module
     (import "host" "f" (func $f (param i32) (result i32)))
     (func (export "g") (param i32) (result i32)
         (i32.add (call $f (local.get 0)) (local.get 0))))"#;
-
-/// The host takes them from any module.
-#[test]
-fn trampolines_to_the_host_save_what_a_call_preserves() {
-    let engine = Engine::new(&config(true)).unwrap();
-    let elf = engine.precompile_module(&wat::parse_str(ORDINARY).unwrap());
-    let elf = elf.unwrap();
-    let elf = object::File::parse(&*elf).unwrap();
-    let section = elf.section_by_name(ELF_WASMTIME_YURT_SUSPEND).unwrap();
-    let table = Table::parse(section.data().unwrap(), HOST.architecture).unwrap();
-    let int = |number| Register::Int(number);
-    let mut expected: Vec<_> = [3, 12, 13, 14, 15].map(int).to_vec();
-    if cfg!(target_arch = "aarch64") {
-        expected = (19..=28).map(int).collect();
-        expected.extend((8..=15).map(Register::Float));
-    }
-    let mut trampolines = 0;
-    for symbol in elf.symbols() {
-        if !symbol
-            .name()
-            .unwrap()
-            .ends_with("::wasm_to_array_trampoline")
-        {
-            continue;
-        }
-        trampolines += 1;
-        let end = symbol.address() + symbol.size();
-        let function = table.function(end as u32).unwrap().unwrap();
-        for register in &expected {
-            let mut saved = function.saved().iter();
-            assert!(saved.any(|(saved, _)| saved == register), "{register:?}");
-        }
-        assert_eq!(function.saved().len(), expected.len());
-    }
-    assert!(trampolines > 0);
-}
 
 #[test]
 fn only_what_can_suspend_changes() {

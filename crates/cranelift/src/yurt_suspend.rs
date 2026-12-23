@@ -229,13 +229,8 @@ impl EntryState {
     }
 }
 
-/// The metadata of a compiled function with these recorded calls.
-pub(crate) fn metadata(
-    code: &MachBufferFinalized,
-    target: Architecture,
-    calls: &Calls,
-) -> Result<Metadata> {
-    let frame = code.frame_layout().expect("every function has a layout");
+/// The registers of its callers that a compiled function saves, and where.
+fn saved(code: &MachBufferFinalized) -> Result<Vec<(Register, i32)>> {
     let saved = code
         .saved_registers()
         .ok_or_else(|| format_err!("the unwind information lacks a saved register"))?;
@@ -247,11 +242,33 @@ pub(crate) fn metadata(
         };
         (register, offset)
     });
+    Ok(saved.collect())
+}
+
+/// Checks that a trampoline to a host function saves the registers where the
+/// runtime looks for them.
+pub(crate) fn check_trampoline(code: &MachBufferFinalized, target: Architecture) -> Result<()> {
+    let mut saved = saved(code)?;
+    saved.sort_by_key(|(_, offset)| *offset);
+    ensure!(
+        saved == suspend::trampoline_saves(target),
+        "a trampoline saves its registers at {saved:?}"
+    );
+    Ok(())
+}
+
+/// The metadata of a compiled function with these recorded calls.
+pub(crate) fn metadata(
+    code: &MachBufferFinalized,
+    target: Architecture,
+    calls: &Calls,
+) -> Result<Metadata> {
+    let frame = code.frame_layout().expect("every function has a layout");
     let mut metadata = Metadata::new(
         target,
         code.total_size(),
         frame.frame_to_fp_offset,
-        saved.collect(),
+        saved(code)?,
         calls.budget.clone(),
     )?;
     for site in code.suspend_sites() {
@@ -339,5 +356,91 @@ fn place_type(ty: ir::Type) -> Type {
         types::F32 => Type::F32,
         types::F64 => Type::F64,
         _ => unreachable!("no recorded local is computed from {ty}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cranelift_codegen::SuspendOp;
+
+    /// The runtime does the operations as Cranelift does.
+    #[test]
+    fn evaluation_agrees() {
+        use SuspendOpKind::*;
+        let edge = [
+            0,
+            1,
+            7,
+            33,
+            0x7f,
+            0x80,
+            0x8000,
+            1 << 31,
+            1 << 63,
+            u64::MAX,
+            0x0123_4567_89ab_cdef,
+        ];
+        let ints = [types::I8, types::I16, types::I32, types::I64];
+        let mut ops = Vec::new();
+        for from in ints {
+            let mut push = |kind, ty, constant, constant_first| {
+                let op = SuspendOp {
+                    kind,
+                    ty,
+                    constant,
+                    constant_first,
+                };
+                ops.push((from, op));
+            };
+            push(Bnot, from, 0, false);
+            push(Ineg, from, 0, false);
+            for to in ints {
+                if to.bits() > from.bits() {
+                    push(Uextend, to, 0, false);
+                    push(Sextend, to, 0, false);
+                } else if to.bits() < from.bits() {
+                    push(Ireduce, to, 0, false);
+                }
+            }
+            for kind in [Iadd, Isub, Imul, Band, Bor, Bxor, Ishl, Ushr, Sshr] {
+                for constant in edge {
+                    push(kind, from, constant, false);
+                    push(kind, from, constant, true);
+                }
+            }
+        }
+        let places = |ty| SuspendValue {
+            place: SuspendPlace::Int(0),
+            ty,
+            ops: Vec::new(),
+        };
+        let mut compared = 0;
+        for (from, op) in &ops {
+            // A second operation finds bits that the first left behind, and a
+            // wrong type: all that change the type, and some of the others.
+            let next = ops.iter().filter(|(from, _)| *from == op.ty).enumerate();
+            let next = next.filter(|(i, (from, next))| *from != next.ty || i % 17 == 0);
+            for ops in next
+                .map(|(_, (_, next))| vec![*op, *next])
+                .chain([vec![*op]])
+            {
+                let value = SuspendValue {
+                    ops,
+                    ..places(*from)
+                };
+                for leaf in edge {
+                    let read = location(Type::I64, &value).evaluate(leaf);
+                    assert_eq!(read, value.evaluate(leaf), "{value:?} of {leaf:#x}");
+                    compared += 1;
+                }
+            }
+        }
+        assert!(compared > 10_000);
+        for ty in [types::F32, types::F64] {
+            let value = places(ty);
+            let read = location(Type::F64, &value).evaluate(u64::MAX);
+            assert_eq!(read, value.evaluate(u64::MAX));
+        }
     }
 }

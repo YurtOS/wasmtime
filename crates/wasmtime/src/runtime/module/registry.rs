@@ -14,8 +14,8 @@ use core::ops::Range;
 use core::ptr::NonNull;
 use wasmtime_core::undo::Undo;
 use wasmtime_environ::{
-    CompiledFunctionsTable, FuncKey, StaticModuleIndex, VMSharedTypeIndex,
-    collections::btree_map::Entry,
+    CompiledFunctionsTable, DefinedFuncIndex, FuncIndex, FuncKey, StaticModuleIndex,
+    VMSharedTypeIndex, collections::btree_map::Entry,
 };
 
 /// Used for registering modules with a store.
@@ -471,6 +471,59 @@ impl ModuleRegistry {
         let stock = FuncKey::YurtStockFunction(module, function);
         let loc = code.index.func_loc(stock)?;
         Some(pc - text_offset + loc.start as usize)
+    }
+
+    /// What is known about the Wasm function that a call returns to at `pc`:
+    /// its index in its module, the suspend section of its code, and `pc` as an
+    /// offset for that. The function that the engine made to run a module's
+    /// start function has no index. `None` if there is no Wasm function.
+    pub fn yurt_suspended_function(&self, pc: usize) -> Option<(Option<FuncIndex>, &[u8], u32)> {
+        let (code, key, return_address) = self.yurt_calling_function(pc)?;
+        let function = if let FuncKey::ModuleStartup(..) = key {
+            None
+        } else {
+            let (module, function) = key.wasm_function()?;
+            Some(self.yurt_func_index(code, module, function)?)
+        };
+        let section = code.code.code_memory().yurt_suspend_data();
+        Some((function, section, return_address))
+    }
+
+    /// The index of the function that the host entered through the trampoline
+    /// that a call returns to at `entry`, unless that is the function in which a
+    /// call returns to `outermost`.
+    pub fn yurt_hidden_entry(&self, entry: usize, outermost: Option<usize>) -> Option<FuncIndex> {
+        let (code, entry, _) = self.yurt_calling_function(entry).expect("a trampoline");
+        let (module, function) = entry.unwrap_array_to_wasm_trampoline();
+        let found = outermost.and_then(|pc| self.yurt_calling_function(pc));
+        if let Some((other, key, _)) = found
+            && core::ptr::eq(code, other)
+            && key.wasm_function() == Some((module, function))
+        {
+            return None;
+        }
+        let index = self.yurt_func_index(code, module, function);
+        Some(index.expect("the module of a running function"))
+    }
+
+    /// The function in which a call returns to `pc`, and `pc` as an offset in
+    /// its code.
+    fn yurt_calling_function(&self, pc: usize) -> Option<(&LoadedCode, FuncKey, u32)> {
+        // A call can be the last instruction.
+        let (code, text_offset) = self.loaded_code_by_pc(pc - 1)?;
+        let text_offset = u32::try_from(text_offset).ok()?;
+        let key = code.index.func_by_text_offset(text_offset)?;
+        Some((code, key, text_offset + 1))
+    }
+
+    fn yurt_func_index(
+        &self,
+        code: &LoadedCode,
+        module: StaticModuleIndex,
+        function: DefinedFuncIndex,
+    ) -> Option<FuncIndex> {
+        let module = self.modules.get((*code.modules.get(module)?)?)?;
+        Some(module.env_module().func_index(function))
     }
 
     pub fn wasm_to_array_trampoline(
