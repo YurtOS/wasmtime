@@ -2481,9 +2481,14 @@ impl Config {
     ///
     /// Of other modules, only the trampolines to host functions change.
     ///
-    /// Supported on x86-64 and AArch64 with Cranelift, and not together with
-    /// guest debugging. Incomplete: the function that copies the frames is not
-    /// there yet.
+    /// A host function copies the frames with
+    /// [`Caller::yurt_copy_frames`](crate::Caller::yurt_copy_frames).
+    ///
+    /// Compiled modules have no [native unwind
+    /// information](Config::native_unwind_info), as if that was turned off.
+    ///
+    /// Supported on x86-64 and AArch64 with Cranelift, except on Windows, and
+    /// not together with guest debugging or stack switching.
     ///
     /// The default value for this is `false`.
     pub fn yurt_copy_frames(&mut self, enable: bool) -> &mut Self {
@@ -3019,6 +3024,15 @@ impl Config {
                 ),
                 "copying frames is not supported on {target}"
             );
+            // Its ABI needs the native unwind information.
+            ensure!(
+                self.compiler_target().operating_system != target_lexicon::OperatingSystem::Windows,
+                "copying frames is not supported on Windows"
+            );
+            ensure!(
+                self.native_unwind_info != Some(true),
+                "there is no native unwind information when frames are copied"
+            );
             ensure!(
                 !tunables.winch_callable,
                 "copying frames is not supported with Winch"
@@ -3026,6 +3040,10 @@ impl Config {
             ensure!(
                 !tunables.debug_guest,
                 "copying frames is not supported with guest debugging"
+            );
+            ensure!(
+                !features.contains(WasmFeatures::STACK_SWITCHING),
+                "copying frames is not supported with stack switching"
             );
         }
 
@@ -3187,7 +3205,14 @@ impl Config {
             .flags
             .insert("enable_multi_ret_implicit_sret".into(), UserSpecified::No);
 
-        if let Some(unwind_requested) = self.native_unwind_info {
+        // When frames are copied, the compiler itself needs to know where
+        // registers are saved. It does not write that to the compiled module.
+        let unwind_info = if tunables.yurt_copy_frames {
+            Some(true)
+        } else {
+            self.native_unwind_info
+        };
+        if let Some(unwind_requested) = unwind_info {
             if !self
                 .compiler_config_mut()
                 .ensure_setting_unset_or_given("unwind_info", &unwind_requested.to_string())
@@ -3196,15 +3221,6 @@ impl Config {
                     "incompatible settings requested for Cranelift and Wasmtime `unwind-info` settings"
                 );
             }
-        }
-
-        // The offsets of saved registers come from there.
-        if tunables.yurt_copy_frames
-            && !self
-                .compiler_config_mut()
-                .ensure_setting_unset_or_given("unwind_info", "true")
-        {
-            bail!("`native_unwind_info` cannot be disabled when frames are copied");
         }
 
         if target.operating_system == target_lexicon::OperatingSystem::Windows {
@@ -5211,6 +5227,10 @@ impl Engine {
     pub fn get_native_unwind_info(&self) -> Option<bool> {
         #[cfg(any(feature = "cranelift", feature = "winch"))]
         if let Some(compiler) = self.compiler() {
+            // Then only the compiler has it.
+            if self.tunables().yurt_copy_frames {
+                return Some(false);
+            }
             let flags = compiler.flags();
             let (_, FlagValue::Bool(b)) = flags.iter().find(|(f, _)| *f == "unwind_info")? else {
                 return None;

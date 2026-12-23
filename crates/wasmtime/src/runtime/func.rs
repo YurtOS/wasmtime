@@ -1,5 +1,6 @@
 use crate::error::OutOfMemory;
 use crate::prelude::*;
+pub use crate::runtime::vm::CopyRefusal;
 use crate::runtime::vm::{
     self, InterpreterRef, SendSyncPtr, StoreBox, UncaughtException, VMArrayCallHostFuncContext,
     VMCommonStackInformation, VMContext, VMFuncRef, VMFunctionImport, VMOpaqueContext,
@@ -1617,6 +1618,8 @@ impl EntryStoreContext {
             let stack_chain =
                 mem::replace(&mut *vm_store_context.stack_chain.get(), new_stack_chain);
 
+            *vm_store_context.yurt_entries.get() += 1;
+
             // Zero these out, rather than leave the previous activation's
             // values behind, so that if we call into a host function callee
             // (which never runs an entry trampoline to overwrite them) and it
@@ -1656,6 +1659,8 @@ impl EntryStoreContext {
             *(*self.vm_store_context).last_wasm_entry_trap_handler.get() =
                 self.last_wasm_entry_trap_handler;
             *(*self.vm_store_context).stack_chain.get() = self.stack_chain.clone();
+            // Not restored: the activations on two fibers can end in any order.
+            *(*self.vm_store_context).yurt_entries.get() -= 1;
         }
     }
 }
@@ -2041,6 +2046,30 @@ impl<T> Caller<'_, T> {
             store: self.store.as_context_mut(),
             caller: self.caller,
         }
+    }
+
+    /// Returns the bytes that Asyncify would have written if the guest had been
+    /// made to unwind by this call: those of the innermost frame first. Guest
+    /// memory is not touched, and a refusal leaves nothing behind.
+    ///
+    /// To suspend the guest, write the bytes where its functions are to read
+    /// them and return an error from this host function. To continue it, make
+    /// it rewind. The values that Asyncify saves and nobody reads are zeros
+    /// here.
+    ///
+    /// Asyncify's state must be 0, or the bytes mean nothing.
+    ///
+    /// A function that made a tail call has no frame. If a function with records
+    /// called it, nobody can see that it ran: the copy is not refused, but the
+    /// guest traps when it rewinds.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`Config::yurt_copy_frames`](crate::Config::yurt_copy_frames)
+    /// is not enabled, and if what the compiler wrote about the guest's frames
+    /// does not describe them.
+    pub fn yurt_copy_frames(&mut self, limit: usize) -> Result<Vec<u8>, CopyRefusal> {
+        crate::runtime::vm::yurt_copy_frames(self.store.0, limit)
     }
 
     /// Looks up an export from the caller's module by the `name` given.

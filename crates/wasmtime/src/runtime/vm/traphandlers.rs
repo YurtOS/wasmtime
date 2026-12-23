@@ -7,6 +7,7 @@
 )]
 
 mod backtrace;
+mod yurt_copy_frames;
 
 #[cfg(feature = "coredump")]
 #[path = "traphandlers/coredump_enabled.rs"]
@@ -37,6 +38,8 @@ use wasmtime_unwinder::Handler;
 #[cfg(feature = "debug")]
 pub(crate) use self::backtrace::Activation;
 pub use self::backtrace::Backtrace;
+pub use self::yurt_copy_frames::CopyRefusal;
+pub(crate) use self::yurt_copy_frames::yurt_copy_frames;
 #[cfg(feature = "gc")]
 pub use wasmtime_unwinder::Frame;
 

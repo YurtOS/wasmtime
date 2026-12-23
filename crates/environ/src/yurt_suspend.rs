@@ -82,6 +82,15 @@ impl Type {
         }
     }
 
+    fn truncate(self, bits: u64) -> u64 {
+        bits & (u64::MAX >> (64 - 8 * self.size()))
+    }
+
+    fn sign_extend(self, bits: u64) -> u64 {
+        let unused = 64 - 8 * self.size();
+        ((bits << unused) as i64 >> unused) as u64
+    }
+
     fn is_float(self) -> bool {
         matches!(self, Type::F32 | Type::F64)
     }
@@ -150,6 +159,34 @@ pub struct Op {
     pub constant_first: bool,
 }
 
+impl Op {
+    fn evaluate(&self, from: Type, value: u64) -> u64 {
+        let (a, b) = if self.constant_first {
+            (self.constant, value)
+        } else {
+            (value, self.constant)
+        };
+        // A shift by the width or more shifts by the remainder.
+        let shift = (b % u64::from(8 * self.ty.size())) as u32;
+        let result = match self.kind {
+            OpKind::Uextend | OpKind::Ireduce => value,
+            OpKind::Sextend => from.sign_extend(value),
+            OpKind::Bnot => !value,
+            OpKind::Ineg => value.wrapping_neg(),
+            OpKind::Iadd => a.wrapping_add(b),
+            OpKind::Isub => a.wrapping_sub(b),
+            OpKind::Imul => a.wrapping_mul(b),
+            OpKind::Band => a & b,
+            OpKind::Bor => a | b,
+            OpKind::Bxor => a ^ b,
+            OpKind::Ishl => a << shift,
+            OpKind::Ushr => a >> shift,
+            OpKind::Sshr => (self.ty.sign_extend(a) as i64 >> shift) as u64,
+        };
+        self.ty.truncate(result)
+    }
+}
+
 /// How to compute one value that a call saves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Value {
@@ -161,6 +198,42 @@ pub struct Value {
     pub place_ty: Type,
     /// What to do with it, first operation first.
     pub ops: Vec<Op>,
+}
+
+impl Value {
+    /// The value's bits, zero-extended, given those at `place`. Bits beyond
+    /// `place_ty` are ignored.
+    pub fn evaluate(&self, bits: u64) -> u64 {
+        let mut ty = self.place_ty;
+        let mut value = ty.truncate(bits);
+        for op in &self.ops {
+            value = op.evaluate(ty, value);
+            ty = op.ty;
+        }
+        value
+    }
+}
+
+/// The registers that a trampoline to a host function saves, which are all
+/// that a call preserves, each with the offset of its copy from the frame
+/// pointer. They are where a walk over the frames starts, and nothing on the
+/// stack says which trampoline a guest used, so every one has this layout.
+pub fn trampoline_saves(target: Architecture) -> Vec<(Register, i32)> {
+    let slots = |numbers: Range<u8>, start: i32, register: fn(u8) -> Register| {
+        numbers
+            .zip((start..).step_by(8))
+            .map(move |(number, offset)| (register(number), offset))
+    };
+    match target {
+        Architecture::X86_64 => [(Register::Int(3), -48)]
+            .into_iter()
+            .chain(slots(12..16, -40, Register::Int))
+            .collect(),
+        Architecture::Aarch64(_) => slots(8..16, -144, Register::Float)
+            .chain(slots(19..29, -80, Register::Int))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Which registers a call preserves and where a frame ends.

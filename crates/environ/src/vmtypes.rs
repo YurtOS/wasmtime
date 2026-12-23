@@ -518,6 +518,10 @@ macro_rules! for_each_vm_type {
                 ///
                 /// NB: `UnsafeCell` because JIT code writes to this field.
                 pub lazy_lenders_len: UnsafeCell<usize>,
+
+                /// How many times the host has entered Wasm in this store and
+                /// not left it yet, on any thread. Only the host uses it.
+                pub yurt_entries: UnsafeCell<usize>,
             }
 
             /// JIT-visible representation of the store's current thread for the component
