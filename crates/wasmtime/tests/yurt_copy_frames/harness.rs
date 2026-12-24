@@ -115,6 +115,7 @@ impl Guest {
     /// The first of two instances calls `leaf` of the second as its `next`.
     pub fn new(module: &Module) -> Self {
         let mut store = Store::new(module.engine(), State::default());
+        store.set_epoch_deadline(1);
         let pause = Func::wrap(&mut store, pause);
         let none = Func::wrap(&mut store, |_: i32| -> Result<i32> { bail!("no next") });
         let second = Instance::new(&mut store, module, &[pause.into(), none.into()]).unwrap();

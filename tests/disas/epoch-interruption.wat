@@ -13,8 +13,8 @@
 ;;     gv0 = vmctx
 ;;     gv1 = load.i64 notrap aligned readonly can_move region0 gv0+8
 ;;     gv2 = load.i64 notrap aligned region1 gv1+24
-;;     sig0 = (i64 vmctx) -> i64 tail
-;;     fn0 = colocated u805306368:12 sig0
+;;     sig0 = (i64) preserve_all
+;;     fn0 = colocated u1073741824:12 sig0
 ;;     stack_limit = gv2
 ;;
 ;;                                 block0(v0: i64, v1: i64):
@@ -26,7 +26,8 @@
 ;; @0016                               brif v6, block3, block2(v5)
 ;;
 ;;                                 block3 cold:
-;; @0016                               v7 = call fn0(v0)
+;; @0016                               call fn0(v0)
+;; @0016                               v7 = load.i64 notrap aligned region4 v4+8
 ;; @0016                               jump block2(v7)
 ;;
 ;;                                 block2(v18: i64):
@@ -43,7 +44,8 @@
 ;; @0017                               brif v14, block8, block6(v13)
 ;;
 ;;                                 block8 cold:
-;; @0017                               v15 = call fn0(v0)
+;; @0017                               call fn0(v0)
+;; @0017                               v15 = load.i64 notrap aligned region4 v4+8
 ;; @0017                               jump block6(v15)
 ;;
 ;;                                 block6(v19: i64):
