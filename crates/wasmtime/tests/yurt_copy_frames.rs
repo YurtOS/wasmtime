@@ -114,6 +114,15 @@ fn copied_frames_are_those_of_an_unwind() {
     copies(&modules_of(&with_handler()));
 }
 
+/// The kernel always has epoch checks on.
+#[test]
+fn frames_with_epoch_checks_are_copied() {
+    copies(&[true, false].map(|copy_frames| {
+        let engine = Engine::new(config(copy_frames).epoch_interruption(true)).unwrap();
+        Module::new(&engine, GUEST).unwrap()
+    }));
+}
+
 #[test]
 fn a_stock_continuation_rewinds() {
     rewinds(modules());

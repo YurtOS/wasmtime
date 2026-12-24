@@ -31,6 +31,7 @@ use smallvec::{SmallVec, smallvec};
 use std::iter::Peekable;
 use std::marker::PhantomData;
 use std::mem;
+use target_lexicon::{Architecture, OperatingSystem};
 use wasmparser::{
     BranchHint, FuncValidator, Operator, SectionLimitedIntoIter, WasmModuleResources,
 };
@@ -92,6 +93,7 @@ pub(crate) struct BuiltinFunctions {
 
     builtins: [Option<ir::FuncRef>; BuiltinFunctionIndex::len() as usize],
     breakpoint_trampoline: Option<ir::FuncRef>,
+    new_epoch_trampoline: Option<ir::FuncRef>,
 }
 
 impl BuiltinFunctions {
@@ -100,6 +102,7 @@ impl BuiltinFunctions {
             types: BuiltinFunctionSignatures::new(compiler),
             builtins: [None; BuiltinFunctionIndex::len() as usize],
             breakpoint_trampoline: None,
+            new_epoch_trampoline: None,
         }
     }
 
@@ -129,25 +132,46 @@ impl BuiltinFunctions {
     }
 
     pub(crate) fn patchable_breakpoint(&mut self, func: &mut Function) -> ir::FuncRef {
-        *self.breakpoint_trampoline.get_or_insert_with(|| {
-            let mut signature = ir::Signature::new(CallConv::PreserveAll);
-            signature
-                .params
-                .push(ir::AbiParam::new(self.types.pointer_type));
-            let signature = func.import_signature(signature);
-            let key = FuncKey::PatchableToBuiltinTrampoline(BuiltinFunctionIndex::breakpoint());
-            let (namespace, index) = key.into_raw_parts();
-            let name = ir::ExternalName::User(
-                func.declare_imported_user_function(ir::UserExternalName { namespace, index }),
-            );
-            func.import_function(ir::ExtFuncData {
-                name,
-                signature,
-                colocated: true,
-                patchable: true,
-            })
-        })
+        let builtin = BuiltinFunctionIndex::breakpoint();
+        *self
+            .breakpoint_trampoline
+            .get_or_insert_with(|| preserve_all_builtin(&self.types, func, builtin, true))
     }
+
+    /// `new_epoch` through a trampoline that preserves every register and
+    /// returns nothing. The call is almost never made, so the code around each
+    /// epoch check should not have to keep its values out of the registers
+    /// that an ordinary call clobbers.
+    pub(crate) fn new_epoch_preserving_registers(&mut self, func: &mut Function) -> ir::FuncRef {
+        let builtin = BuiltinFunctionIndex::new_epoch();
+        *self
+            .new_epoch_trampoline
+            .get_or_insert_with(|| preserve_all_builtin(&self.types, func, builtin, false))
+    }
+}
+
+/// Import the trampoline of a builtin that takes only a vmctx, with the
+/// `preserve_all` calling convention.
+fn preserve_all_builtin(
+    types: &BuiltinFunctionSignatures,
+    func: &mut Function,
+    builtin: BuiltinFunctionIndex,
+    patchable: bool,
+) -> ir::FuncRef {
+    let mut signature = ir::Signature::new(CallConv::PreserveAll);
+    signature.params.push(ir::AbiParam::new(types.pointer_type));
+    let signature = func.import_signature(signature);
+    let key = FuncKey::PatchableToBuiltinTrampoline(builtin);
+    let (namespace, index) = key.into_raw_parts();
+    let name = ir::ExternalName::User(
+        func.declare_imported_user_function(ir::UserExternalName { namespace, index }),
+    );
+    func.import_function(ir::ExtFuncData {
+        name,
+        signature,
+        colocated: true,
+        patchable,
+    })
 }
 
 // Generate helper methods on `BuiltinFunctions` above for each named builtin
@@ -960,6 +984,18 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
         builder.switch_to_block(new_epoch_block);
     }
 
+    /// Whether an epoch check may use a `preserve_all` trampoline. On riscv64
+    /// and Pulley that uses vector instructions that may be missing, and
+    /// Windows on AArch64 cannot describe its frame. It is not tested on s390x.
+    fn can_preserve_registers(&self) -> bool {
+        let target = self.isa.triple();
+        match target.architecture {
+            Architecture::X86_64 => true,
+            Architecture::Aarch64(_) => target.operating_system != OperatingSystem::Windows,
+            _ => false,
+        }
+    }
+
     fn epoch_check_full(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -978,12 +1014,24 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
         builder.def_var(self.epoch_deadline_var, deadline);
         self.epoch_check_cached(builder, cur_epoch_value, continuation_block);
 
-        let new_epoch = self.builtin_functions.new_epoch(builder.func);
         let vmctx = self.vmctx_val(&mut builder.cursor());
-        // new_epoch() returns the new deadline, so we don't have to
-        // reload it.
-        let call = self.call_builtin(builder, new_epoch, &[vmctx]);
-        let new_deadline = *builder.func.dfg.inst_results(call).first().unwrap();
+        let new_deadline = if self.can_preserve_registers() {
+            let new_epoch = self
+                .builtin_functions
+                .new_epoch_preserving_registers(builder.func);
+            self.call_builtin(builder, new_epoch, &[vmctx]);
+            // This trampoline returns nothing, so load the new deadline.
+            self.alias_regions
+                .vm_store_context()
+                .epoch_deadline()
+                .load(&mut builder.cursor(), vmstore_ctx)
+        } else {
+            // new_epoch() returns the new deadline, so we don't have to
+            // reload it.
+            let new_epoch = self.builtin_functions.new_epoch(builder.func);
+            let call = self.call_builtin(builder, new_epoch, &[vmctx]);
+            *builder.func.dfg.inst_results(call).first().unwrap()
+        };
         builder.def_var(self.epoch_deadline_var, new_deadline);
         builder.ins().jump(continuation_block, &[]);
         builder.seal_block(continuation_block);

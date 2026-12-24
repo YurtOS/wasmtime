@@ -819,6 +819,185 @@ fn epoch_context_refused_with_fuel(config: &mut Config) -> Result<()> {
     Ok(())
 }
 
+/// A loop with more live values of each kind than there are registers, that
+/// makes no call. A call of the same function writes to every register that the
+/// loop uses.
+fn live_values_wat(vectors: bool) -> String {
+    let mut types = vec![("i32", 20), ("i64", 20), ("f32", 20), ("f64", 20)];
+    if vectors {
+        types.push(("v128", 40));
+    }
+    let [mut locals, mut start, mut step, mut end] = [const { String::new() }; 4];
+    for (ty, count) in types {
+        let shape = if ty == "v128" { "i64x2" } else { ty };
+        for i in 0..count {
+            let next = (i + 1) % count;
+            locals += &format!("(local ${ty}{i} {ty})");
+            start += &match ty {
+                "v128" => format!(
+                    "(local.set ${ty}{i} (i64x2.replace_lane 1
+                        (i64x2.splat (i64.add (local.get $seed) (i64.const {i})))
+                        (i64.const {next})))"
+                ),
+                "i64" => format!("(local.set $i64{i} (i64.add (local.get $seed) (i64.const {i})))"),
+                "i32" => format!(
+                    "(local.set $i32{i} (i32.add (i32.wrap_i64 (local.get $seed)) (i32.const {i})))"
+                ),
+                _ => format!(
+                    "(local.set ${ty}{i} ({ty}.convert_i64_s (i64.add (local.get $seed) (i64.const {i}))))"
+                ),
+            };
+            step += &format!(
+                "(local.set ${ty}{i} ({shape}.add (local.get ${ty}{i}) (local.get ${ty}{next})))"
+            );
+            end += "(call $mix ";
+            end += &match ty {
+                "v128" => format!(
+                    "(i64.xor (i64x2.extract_lane 0 (local.get $v128{i}))
+                              (i64x2.extract_lane 1 (local.get $v128{i})))"
+                ),
+                "i64" => format!("(local.get $i64{i})"),
+                "i32" => format!("(i64.extend_i32_u (local.get $i32{i}))"),
+                "f32" => format!("(i64.extend_i32_u (i32.reinterpret_f32 (local.get $f32{i})))"),
+                _ => format!("(i64.reinterpret_f64 (local.get $f64{i}))"),
+            };
+            end += ")";
+        }
+    }
+    format!(
+        "(module
+            (global $hash (mut i64) (i64.const 0))
+            (func $mix (param i64)
+                (global.set $hash
+                    (i64.add (i64.mul (global.get $hash) (i64.const 31)) (local.get 0))))
+            (func (export \"run\") (param $seed i64) (param $n i32) (result i64)
+                {locals}
+                (global.set $hash (i64.const 0))
+                {start}
+                (loop $l
+                    {step}
+                    (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+                {end}
+                (global.get $hash)))"
+    )
+}
+
+/// Every value that is live at an epoch check is the same after a callback
+/// that runs guest code, whatever registers that code writes to.
+fn live_values_survive(config: &mut Config, vectors: bool) -> Result<()> {
+    const N: i32 = 5;
+    let engine = build_engine(config)?;
+    let module = Module::new(&engine, live_values_wat(vectors))?;
+    let mut store = Store::new(&engine, None::<TypedFunc<(i64, i32), i64>>);
+    let run = |store: &mut Store<_>| -> Result<_> {
+        let instance = Instance::new(&mut *store, &module, &[])?;
+        instance.get_typed_func::<(i64, i32), i64>(store, "run")
+    };
+    let interrupted = run(&mut store)?;
+    let other = run(&mut store)?;
+
+    store.set_epoch_deadline(1);
+    let expected = interrupted.call(&mut store, (1000, N))?;
+
+    *store.data_mut() = Some(other);
+    let callbacks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = callbacks.clone();
+    store.epoch_deadline_callback(move |mut state| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        let mut cx = state.epoch_context_mut().unwrap();
+        cx.set_epoch_deadline(1);
+        let other = cx.data().clone().unwrap();
+        other.call(&mut cx, (-77, 3))?;
+        // The deadline is reached again at once, so every check calls this.
+        Ok(UpdateDeadline::Continue(0))
+    });
+    store.set_epoch_deadline(0);
+    assert_eq!(interrupted.call(&mut store, (1000, N))?, expected);
+    // The function's entry, each turn of its loop, and the calls of `$mix`.
+    let mixed = if vectors { 120 } else { 80 };
+    assert_eq!(callbacks.load(Ordering::Relaxed), 1 + N as usize + mixed);
+    Ok(())
+}
+
+#[wasmtime_test]
+fn epoch_callback_keeps_live_values(config: &mut Config) -> Result<()> {
+    live_values_survive(config, false)
+}
+
+#[wasmtime_test(strategies(not(Winch)), wasm_features(simd))]
+fn epoch_callback_keeps_live_vectors(config: &mut Config) -> Result<()> {
+    live_values_survive(config, true)
+}
+
+/// A reference that is live at an epoch check still names its object after a
+/// callback that collects garbage, also when the collector moves the object.
+/// The callback then allocates more than the heap holds, to write over what the
+/// collection freed.
+#[wasmtime_test(collectors(All), wasm_features(gc, function_references))]
+fn epoch_callback_collects_with_live_references(config: &mut Config) -> Result<()> {
+    let engine = build_engine(config)?;
+    let module = Module::new(
+        &engine,
+        "(module
+            (type $s (struct (field (mut i32))))
+            (func (export \"run\") (param $n i32) (result i32)
+                (local $a (ref null $s)) (local $b (ref null $s))
+                (local.set $a (struct.new $s (i32.const 40)))
+                (local.set $b (struct.new $s (i32.const 2)))
+                (loop $l
+                    (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+                (i32.add (struct.get $s 0 (local.get $a))
+                         (struct.get $s 0 (local.get $b))))
+            (func (export \"litter\")
+                (local $n i32)
+                (local.set $n (i32.const 3000))
+                (loop $l
+                    (drop (struct.new $s (i32.const -1)))
+                    (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))))",
+    )?;
+    let mut store = Store::new(&engine, (0, None::<TypedFunc<(), ()>>));
+    let instance = Instance::new(&mut store, &module, &[])?;
+    let run = instance.get_typed_func::<i32, i32>(&mut store, "run")?;
+    let litter = instance.get_typed_func::<(), ()>(&mut store, "litter")?;
+    store.data_mut().1 = Some(litter);
+    store.epoch_deadline_callback(|mut state| {
+        state.data_mut().0 += 1;
+        let mut cx = state.epoch_context_mut().unwrap();
+        cx.gc(None)?;
+        cx.set_epoch_deadline(1);
+        let litter = cx.data().1.clone().unwrap();
+        litter.call(&mut cx, ())?;
+        Ok(UpdateDeadline::Continue(0))
+    });
+    store.set_epoch_deadline(0);
+    assert_eq!(run.call(&mut store, 3)?, 42);
+    assert_eq!(store.data().0, 4);
+    Ok(())
+}
+
+/// A guest that is interrupted at every depth of its stack, down to the limit,
+/// gets the trap of a stack overflow.
+#[wasmtime_test]
+fn epoch_callback_at_the_stack_limit(config: &mut Config) -> Result<()> {
+    let engine = build_engine(config)?;
+    let module = Module::new(
+        &engine,
+        "(module (func $f (export \"run\") (call $f) (call $f)))",
+    )?;
+    let mut store = Store::new(&engine, 0);
+    store.set_epoch_deadline(0);
+    store.epoch_deadline_callback(|mut state| {
+        *state.data_mut() += 1;
+        Ok(UpdateDeadline::Continue(0))
+    });
+    let instance = Instance::new(&mut store, &module, &[])?;
+    let run = instance.get_typed_func::<(), ()>(&mut store, "run")?;
+    let error = run.call(&mut store, ()).unwrap_err();
+    assert_eq!(error.downcast::<Trap>()?, Trap::StackOverflow);
+    assert!(*store.data() > 100, "{} callbacks", store.data());
+    Ok(())
+}
+
 /// The callback makes a `Rooted` reference, keeps a copy in the store data,
 /// and returns `result`; the interrupted call fails either way.
 fn rooted_in_callback(
