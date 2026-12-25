@@ -219,6 +219,10 @@ impl Engine {
                 // all results in order and then return the first error deterministically, or Ok(_).
                 return input
                     .into_par_iter()
+                    // One item per task. Rayon otherwise hands a thread hundreds of
+                    // neighbouring items that no other thread can take over, and
+                    // a module's largest functions can all be neighbours.
+                    .with_max_len(1)
                     .map(|a| f(a))
                     .collect::<Vec<Result<B, E>>>()
                     .into_iter()
@@ -255,6 +259,8 @@ impl Engine {
                 // `Ok(_)`.
                 return input
                     .into_par_iter()
+                    // One item per task, as in `run_maybe_parallel`.
+                    .with_max_len(1)
                     .map(|a| f(a))
                     .collect::<Vec<Result<(), E>>>()
                     .into_iter()
@@ -1092,5 +1098,69 @@ impl EngineWeak {
     /// strong references (the [`Engine`] type itself) no longer exist.
     pub fn upgrade(&self) -> Option<Engine> {
         alloc::sync::Weak::upgrade(&self.inner).map(|inner| Engine { inner })
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "parallel-compilation",
+    any(feature = "cranelift", feature = "winch")
+))]
+mod tests {
+    use super::*;
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+
+    /// Whether item 1 of a long list starts while item 0 is still running,
+    /// on a pool of two threads.
+    fn neighbours_run_at_once(run: impl FnOnce(&Engine, &(dyn Fn(usize) + Sync)) + Send) -> bool {
+        let engine = Engine::default();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let (started, signal, met) = (Mutex::new(false), Condvar::new(), Mutex::new(false));
+        let item = |i: usize| match i {
+            0 => {
+                let guard = started.lock().unwrap();
+                let (guard, _) = signal
+                    .wait_timeout_while(guard, Duration::from_secs(10), |started| !*started)
+                    .unwrap();
+                *met.lock().unwrap() = *guard;
+            }
+            1 => {
+                *started.lock().unwrap() = true;
+                signal.notify_all();
+            }
+            _ => {}
+        };
+        pool.install(|| run(&engine, &item));
+        met.into_inner().unwrap()
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn parallel_items_next_to_each_other_run_at_once() {
+        assert!(neighbours_run_at_once(|engine, item| {
+            let result = engine.run_maybe_parallel((0..10_000).collect(), |i| {
+                item(i);
+                Ok::<_, ()>(i)
+            });
+            assert_eq!(result.unwrap(), (0..10_000).collect::<Vec<_>>());
+        }));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn parallel_mut_items_next_to_each_other_run_at_once() {
+        assert!(neighbours_run_at_once(|engine, item| {
+            let mut items: Vec<usize> = (0..10_000).collect();
+            engine
+                .run_maybe_parallel_mut(&mut items, |i| {
+                    item(*i);
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+        }));
     }
 }
