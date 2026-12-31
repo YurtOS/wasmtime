@@ -114,6 +114,7 @@ pub enum RecordedType {
     I64,
     F32,
     F64,
+    V128,
 }
 
 impl RecordedType {
@@ -123,6 +124,7 @@ impl RecordedType {
             RecordedType::I64 => ValType::I64,
             RecordedType::F32 => ValType::F32,
             RecordedType::F64 => ValType::F64,
+            RecordedType::V128 => ValType::V128,
         }
     }
 }
@@ -134,6 +136,7 @@ impl RecordedWrite {
             0x7e => RecordedType::I64,
             0x7d => RecordedType::F32,
             0x7c => RecordedType::F64,
+            0x7b => RecordedType::V128,
             0x41 if kind == 0x41 => return Ok(RecordedWrite::Constant(operand)),
             _ => bail!("unknown kind of write {kind:#x}"),
         };
@@ -151,6 +154,10 @@ impl RecordedWrite {
                 ty: RecordedType::I64 | RecordedType::F64,
                 ..
             } => 8,
+            RecordedWrite::Local {
+                ty: RecordedType::V128,
+                ..
+            } => 16,
             _ => 4,
         }
     }
@@ -730,6 +737,30 @@ mod tests {
         assert!(with("", &[1, 2, 2, 4, 3, 5, 3, 0]).unwrap().is_some());
     }
 
+    /// 16 bytes, wherever the values before it end.
+    #[test]
+    fn reads_vectors() {
+        let module = format!("(module {HEAD})").replace("externref)", "externref v128 v128)");
+        let records = |last: u8, cursor: u8| {
+            let writes = [0x41, 0, 0x7b, 6, 0x3b, last, 0x7f, 0, cursor];
+            [&RECORDS[..10], &[1, 0, 4], &writes].concat()
+        };
+        let read = read_wat(&module, &records(7, 40)).unwrap().unwrap();
+        let local = |index, ty, live| RecordedWrite::Local { index, ty, live };
+        let expected = [
+            RecordedWrite::Constant(0),
+            local(6, RecordedType::V128, true),
+            local(7, RecordedType::V128, false),
+            local(0, RecordedType::I32, true),
+        ];
+        assert_eq!(read.functions[0].calls[0].writes, expected);
+        assert_eq!(expected.map(RecordedWrite::size), [4, 16, 16, 4]);
+
+        refused(read_wat(&module, &records(7, 24)), "the final cursor");
+        refused(read_wat(&module, &records(2, 40)), "local 2 as an V128");
+        refused(read_wat(&module, &records(5, 40)), "local 5 as an V128");
+    }
+
     #[test]
     fn only_asyncified_modules() {
         let plain = wat::parse_str("(module (func (export \"_start\")))").unwrap();
@@ -989,7 +1020,7 @@ mod tests {
         refused(change(20, 0), "call 0 is out of order");
         refused(change(12, 0), "nothing is recorded");
         refused(change(12, 0x7f), "a count exceeds");
-        for kind in [0x7b, 0x6f, 0x01, 0x3b, 0x80, 0xff] {
+        for kind in [0x7a, 0x6f, 0x01, 0x3a, 0x80, 0xff] {
             refused(change(15, kind), "unknown kind of write");
         }
         // The wrong type, a local that does not exist, and a reference.

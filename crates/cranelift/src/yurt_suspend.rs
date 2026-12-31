@@ -344,6 +344,7 @@ fn value_type(ty: RecordedType) -> Type {
         RecordedType::I64 => Type::I64,
         RecordedType::F32 => Type::F32,
         RecordedType::F64 => Type::F64,
+        RecordedType::V128 => Type::V128,
     }
 }
 
@@ -355,6 +356,7 @@ fn place_type(ty: ir::Type) -> Type {
         types::I64 => Type::I64,
         types::F32 => Type::F32,
         types::F64 => Type::F64,
+        ty if ty.is_vector() && ty.bits() == 128 => Type::V128,
         _ => unreachable!("no recorded local is computed from {ty}"),
     }
 }
@@ -430,8 +432,8 @@ mod tests {
                     ..places(*from)
                 };
                 for leaf in edge {
-                    let read = location(Type::I64, &value).evaluate(leaf);
-                    assert_eq!(read, value.evaluate(leaf), "{value:?} of {leaf:#x}");
+                    let read = location(Type::I64, &value).evaluate(leaf.into());
+                    assert_eq!(read, value.evaluate(leaf).into(), "{value:?} of {leaf:#x}");
                     compared += 1;
                 }
             }
@@ -439,8 +441,8 @@ mod tests {
         assert!(compared > 10_000);
         for ty in [types::F32, types::F64] {
             let value = places(ty);
-            let read = location(Type::F64, &value).evaluate(u64::MAX);
-            assert_eq!(read, value.evaluate(u64::MAX));
+            let read = location(Type::F64, &value).evaluate(u64::MAX.into());
+            assert_eq!(read, value.evaluate(u64::MAX).into());
         }
     }
 }

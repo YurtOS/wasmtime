@@ -92,12 +92,12 @@ struct Slots {
 }
 
 impl Slots {
-    /// Reads `size` bytes.
+    /// Reads `size` bytes, at most 16.
     ///
     /// # Safety
     ///
     /// Both must be the frame pointers of neighboring frames on the stack.
-    unsafe fn read(&self, offset: i32, size: u32) -> u64 {
+    unsafe fn read(&self, offset: i32, size: u32) -> u128 {
         let start = self.fp.wrapping_add_signed(offset as isize);
         // The callee's frame pointer points to its saved frame pointer and
         // return address.
@@ -106,13 +106,13 @@ impl Slots {
             start >= end && start < self.fp && size as usize <= self.fp - start,
             "{size} bytes at {offset} are not in the frame"
         );
-        let mut bytes = [0; 8];
+        let mut bytes = [0; 16];
         // Safety: the bytes are in a frame on the stack, all of which is
         // mapped. The guest is not running, so nobody writes them.
         unsafe {
             core::ptr::copy_nonoverlapping(start as *const u8, bytes.as_mut_ptr(), size as usize);
         }
-        u64::from_le_bytes(bytes)
+        u128::from_le_bytes(bytes)
     }
 }
 
@@ -242,8 +242,8 @@ unsafe fn copy_frame(
     for value in values {
         let value = value.expect(DAMAGED);
         let place = match value.place {
-            Place::Constant(bits) => bits,
-            Place::Register(register) => *registers.slot(register),
+            Place::Constant(bits) => bits.into(),
+            Place::Register(register) => (*registers.slot(register)).into(),
             // Safety: as this function requires.
             Place::Frame(offset) => unsafe { slots.read(offset, value.place_ty.size()) },
         };
@@ -255,7 +255,7 @@ unsafe fn copy_frame(
     }
     for (register, offset) in saved {
         // Safety: as this function requires.
-        *registers.slot(register) = unsafe { slots.read(offset, 8) };
+        *registers.slot(register) = unsafe { slots.read(offset, 8) as u64 };
     }
     Ok(())
 }
