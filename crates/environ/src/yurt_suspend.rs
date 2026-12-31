@@ -27,6 +27,9 @@
 //! the frame pointer (signed LEB128). If there are operations, the type of
 //! what is at the place follows, and each operation is its kind, plus 128 if
 //! the constant is the first operand, its type, and the constant (LEB128).
+//!
+//! A `v128` has type 0 and 15 operations, which no other value has. It has no
+//! operations, and its constant is zero-extended.
 
 use crate::bytes;
 use crate::prelude::*;
@@ -60,16 +63,18 @@ pub enum Type {
     F64,
     I8,
     I16,
+    V128,
 }
 
 impl Type {
-    const ALL: [Type; 6] = [
+    const ALL: [Type; 7] = [
         Type::I32,
         Type::I64,
         Type::F32,
         Type::F64,
         Type::I8,
         Type::I16,
+        Type::V128,
     ];
 
     /// The number of bytes of a value.
@@ -79,9 +84,11 @@ impl Type {
             Type::I16 => 2,
             Type::I32 | Type::F32 => 4,
             Type::I64 | Type::F64 => 8,
+            Type::V128 => 16,
         }
     }
 
+    /// For types of at most 64 bits, as the next one.
     fn truncate(self, bits: u64) -> u64 {
         bits & (u64::MAX >> (64 - 8 * self.size()))
     }
@@ -95,6 +102,9 @@ impl Type {
         matches!(self, Type::F32 | Type::F64)
     }
 }
+
+/// What a value of type `V128` has for the number of operations.
+const VECTOR: u8 = 15;
 
 /// Where a value is while the call runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,7 +200,7 @@ impl Op {
 /// How to compute one value that a call saves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Value {
-    /// The type of the value: `I32`, `I64`, `F32` or `F64`.
+    /// The type of the value: `I32`, `I64`, `F32`, `F64` or `V128`.
     pub ty: Type,
     /// Where the operations start.
     pub place: Place,
@@ -203,14 +213,17 @@ pub struct Value {
 impl Value {
     /// The value's bits, zero-extended, given those at `place`. Bits beyond
     /// `place_ty` are ignored.
-    pub fn evaluate(&self, bits: u64) -> u64 {
+    pub fn evaluate(&self, bits: u128) -> u128 {
         let mut ty = self.place_ty;
-        let mut value = ty.truncate(bits);
+        if ty == Type::V128 {
+            return bits;
+        }
+        let mut value = ty.truncate(bits as u64);
         for op in &self.ops {
             value = op.evaluate(ty, value);
             ty = op.ty;
         }
-        value
+        value.into()
     }
 }
 
@@ -300,7 +313,7 @@ impl Limits {
             Place::Constant(bits) => {
                 let bytes = value.place_ty.size();
                 ensure!(
-                    bytes == 8 || bits >> (8 * bytes) == 0,
+                    bytes >= 8 || bits >> (8 * bytes) == 0,
                     "constant {bits:#x} is no {:?}",
                     value.place_ty
                 );
@@ -308,8 +321,10 @@ impl Limits {
             Place::Register(register) => {
                 self.register(register)?;
                 let float = matches!(register, Register::Float(_));
+                // On AArch64 a call preserves only half of a vector, and on
+                // x86-64 none of it.
                 ensure!(
-                    float == value.place_ty.is_float(),
+                    value.place_ty != Type::V128 && float == value.place_ty.is_float(),
                     "{register:?} holds no {:?}",
                     value.place_ty
                 );
@@ -318,12 +333,12 @@ impl Limits {
         }
         let types = [value.place_ty].into_iter();
         let types = types.chain(value.ops.iter().map(|op| op.ty));
+        let no_int = |ty: &Type| ty.is_float() || *ty == Type::V128;
+        if let Some(ty) = types.clone().find(no_int) {
+            ensure!(value.ops.is_empty(), "an operation on a {ty:?}");
+        }
         ensure!(
-            value.ops.is_empty() || types.clone().all(|ty| !ty.is_float()),
-            "an operation on a float"
-        );
-        ensure!(
-            types.last() == Some(value.ty) && value.ty as u8 <= Type::F64 as u8,
+            types.last() == Some(value.ty) && !matches!(value.ty, Type::I8 | Type::I16),
             "the value is no {:?}",
             value.ty
         );
@@ -490,7 +505,11 @@ fn decode(bytes: &mut &[u8]) -> Result<Value> {
         Some(*first)
     };
     let head = byte(bytes).ok_or_else(damaged)?;
-    let ty = Type::ALL[usize::from(head & 3)];
+    let (ty, count) = match (head & 3, head >> 4) {
+        (0, VECTOR) => (Type::V128, 0),
+        (_, VECTOR) => return Err(damaged()),
+        (ty, count) => (Type::ALL[usize::from(ty)], count),
+    };
     let place = match (head >> 2) & 3 {
         0 => bytes::read_uleb(bytes).map(Place::Constant),
         1 => byte(bytes).map(|n| Place::Register(Register::Int(n))),
@@ -503,10 +522,10 @@ fn decode(bytes: &mut &[u8]) -> Result<Value> {
     let mut place_ty = ty;
     let mut ops = Vec::new();
     let op_ty = |bytes: &mut &[u8]| Some(*Type::ALL.get(usize::from(byte(bytes)?))?);
-    if head >> 4 != 0 {
+    if count != 0 {
         place_ty = op_ty(bytes).ok_or_else(damaged)?;
     }
-    for _ in 0..head >> 4 {
+    for _ in 0..count {
         let kind = byte(bytes).ok_or_else(damaged)?;
         ops.push(Op {
             kind: *OpKind::ALL
@@ -581,8 +600,12 @@ impl FunctionBuilder {
             Place::Register(Register::Float(_)) => 2,
             Place::Frame(_) => 3,
         };
-        ensure!(value.ops.len() < 16, "too many operations");
-        let head = value.ty as u8 | kind << 2 | (value.ops.len() as u8) << 4;
+        ensure!(value.ops.len() < usize::from(VECTOR), "too many operations");
+        let (ty, count) = match value.ty {
+            Type::V128 => (0, VECTOR),
+            ty => (ty as u8, value.ops.len() as u8),
+        };
+        let head = ty | kind << 2 | count << 4;
         self.values.push(head);
         match value.place {
             Place::Constant(bits) => bytes::write_uleb(&mut self.values, bits),
@@ -767,6 +790,10 @@ mod tests {
             vec![vec![
                 constant(1 << 63, Type::F64),
                 at(Place::Frame(-32), Type::F32),
+                at(Place::Frame(-32), Type::V128),
+                at(Place::Frame(-17), Type::V128),
+                constant(0, Type::V128),
+                constant(7, Type::I32),
             ]],
         ];
         let [first, second] = calls;
@@ -924,6 +951,15 @@ mod tests {
     }
 
     #[test]
+    fn a_vector_is_all_of_its_bits() {
+        let bits = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
+        let value = |ty| at(Place::Frame(-32), ty).evaluate(bits);
+        assert_eq!(value(Type::V128), bits);
+        assert_eq!(value(Type::F64), 0x0011_2233_4455_6677);
+        assert_eq!(value(Type::F32), 0x4455_6677);
+    }
+
+    #[test]
     fn values_are_checked() {
         let mut function = FunctionBuilder::new(X86, 16, 32, Vec::new(), Budget::new(0)).unwrap();
         refused(function.call(0), "out of order");
@@ -956,9 +992,32 @@ mod tests {
         let mut value = constant(1, Type::F32);
         value.ty = Type::I32;
         value.ops = vec![op];
-        check(value, "an operation on a float");
+        check(value, "an operation on a F32");
+        for count in [15, 16] {
+            let mut value = constant(1, Type::I32);
+            value.ops = vec![op; count];
+            check(value, "too many operations");
+        }
+
+        check(at(Place::Frame(-15), Type::V128), "are not in a frame");
+        check(at(Place::Frame(-33), Type::V128), "are not in a frame");
+        let mut value = constant(1, Type::V128);
+        value.ty = Type::I32;
+        value.ops = vec![op];
+        check(value, "an operation on a V128");
         let mut value = constant(1, Type::I32);
-        value.ops = vec![op; 16];
-        check(value, "too many operations");
+        value.ty = Type::V128;
+        value.ops = vec![Op {
+            ty: Type::V128,
+            ..op
+        }];
+        check(value, "an operation on a V128");
+        // A call preserves half of it.
+        let mut function = FunctionBuilder::new(ARM, 16, 32, Vec::new(), Budget::new(0)).unwrap();
+        function.call(8).unwrap();
+        for register in [Register::Float(8), Register::Int(19)] {
+            let value = at(Place::Register(register), Type::V128);
+            refused(function.value(&value), "holds no V128");
+        }
     }
 }

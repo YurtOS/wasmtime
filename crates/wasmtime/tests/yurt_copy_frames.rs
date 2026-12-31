@@ -19,6 +19,8 @@ use wasmtime_environ::yurt_suspend::{Op, OpKind, Place, Table, Type};
 #[path = "yurt_copy_frames/harness.rs"]
 mod harness;
 use harness::*;
+#[path = "yurt_copy_frames/vectors.rs"]
+mod vectors;
 
 #[track_caller]
 fn refused(config: &Config, reason: &str) {
