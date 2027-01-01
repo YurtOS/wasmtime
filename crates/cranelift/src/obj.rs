@@ -69,7 +69,7 @@ pub struct ModuleTextBuilder<'a> {
     /// The WebAssembly module we're generating code for.
     text_section: SectionId,
 
-    unwind_info: UnwindInfoBuilder<'a>,
+    unwind_info: UnwindInfoBuilder,
 
     /// In-progress text section that we're using cranelift's `MachBuffer` to
     /// build to resolve relocations (calls) between functions.
@@ -80,7 +80,7 @@ pub struct ModuleTextBuilder<'a> {
 
     /// The alignment and bytes of each separate constant. `finish` writes the
     /// constants to their own section.
-    constants: Vec<(u32, &'a [u8])>,
+    constants: Vec<(u32, Box<[u8]>)>,
 
     ctrl_plane: ControlPlane,
 }
@@ -142,7 +142,7 @@ impl<'a> ModuleTextBuilder<'a> {
     pub fn append_func(
         &mut self,
         name: &str,
-        compiled_func: &'a CompiledFunction,
+        compiled_func: &CompiledFunction,
         resolve_reloc_target: impl Fn(wasmtime_environ::FuncKey) -> usize,
     ) -> (Option<SymbolId>, Range<u64>) {
         let body = compiled_func.buffer.data();
@@ -228,7 +228,7 @@ impl<'a> ModuleTextBuilder<'a> {
             for (&start, end) in constants.offsets.iter().zip(ends) {
                 self.constants.push((
                     constant_align(start, constants.buffer.min_alignment),
-                    &data[start as usize..end as usize],
+                    data[start as usize..end as usize].into(),
                 ));
             }
             for r in &constants.refs {
@@ -285,8 +285,8 @@ impl<'a> ModuleTextBuilder<'a> {
                 &mut self.ctrl_plane,
             );
             let mut end = start;
-            for (align, data) in &self.constants {
-                let offset = self.text.append(true, data, *align, &mut self.ctrl_plane);
+            for (align, data) in std::mem::take(&mut self.constants) {
+                let offset = self.text.append(true, &data, align, &mut self.ctrl_plane);
                 end = offset + u64::try_from(data.len()).unwrap();
             }
             constants_range = Some(start..end);
@@ -333,10 +333,10 @@ impl<'a> ModuleTextBuilder<'a> {
 /// Builder used to create unwind information for a set of functions added to a
 /// text section.
 #[derive(Default)]
-struct UnwindInfoBuilder<'a> {
+struct UnwindInfoBuilder {
     windows_xdata: Vec<u8>,
     windows_pdata: Vec<RUNTIME_FUNCTION>,
-    systemv_unwind_info: Vec<(u64, &'a systemv::UnwindInfo)>,
+    systemv_unwind_info: Vec<(u64, systemv::UnwindInfo)>,
 }
 
 // This is a mirror of `RUNTIME_FUNCTION` in the Windows API, but defined here
@@ -351,7 +351,7 @@ struct RUNTIME_FUNCTION {
     unwind_address: u32,
 }
 
-impl<'a> UnwindInfoBuilder<'a> {
+impl UnwindInfoBuilder {
     /// Pushes the unwind information for a function into this builder.
     ///
     /// The function being described must be located at `function_offset` within
@@ -360,7 +360,7 @@ impl<'a> UnwindInfoBuilder<'a> {
     ///
     /// The `info` should come from Cranelift. and is handled here depending on
     /// its flavor.
-    fn push(&mut self, function_offset: u64, function_len: u64, info: &'a UnwindInfo) {
+    fn push(&mut self, function_offset: u64, function_len: u64, info: &UnwindInfo) {
         match info {
             // Windows unwind information is stored in two locations:
             //
@@ -457,7 +457,8 @@ impl<'a> UnwindInfoBuilder<'a> {
             // System-V is different enough that we just record the unwinding
             // information to get processed at a later time.
             UnwindInfo::SystemV(info) => {
-                self.systemv_unwind_info.push((function_offset, info));
+                self.systemv_unwind_info
+                    .push((function_offset, info.clone()));
             }
 
             _ => panic!("some unwind info isn't handled here"),

@@ -1173,7 +1173,7 @@ impl FunctionIndices {
         self,
         mut obj: object::write::Object<'static>,
         engine: &'a Engine,
-        compiled_funcs: Vec<(String, FuncKey, Box<dyn Any + Send + Sync>)>,
+        mut compiled_funcs: Vec<(String, FuncKey, Box<dyn Any + Send + Sync>)>,
         translations: PrimaryMap<StaticModuleIndex, ModuleTranslation<'_>>,
         dwarf_package_bytes: Option<&[u8]>,
     ) -> Result<(wasmtime_environ::ObjectBuilder<'a>, Artifacts)> {
@@ -1186,7 +1186,7 @@ impl FunctionIndices {
         let tunables = engine.tunables();
         let symbol_ids_and_locs = compiler.append_code(
             &mut obj,
-            &compiled_funcs,
+            &mut compiled_funcs,
             &|_caller_index: usize, callee: FuncKey| {
                 self.indices.get(&callee).copied().unwrap_or_else(|| {
                     panic!("cannot resolve relocation! no index for callee {callee:?}")

@@ -327,10 +327,13 @@ pub trait Compiler: Send + Sync {
     ///
     /// The return value is an index within `funcs` that the relocation points
     /// to.
+    ///
+    /// Once appended, a function that [`Compiler::append_dwarf`] will not read
+    /// may be replaced with `()` to free its memory.
     fn append_code(
         &self,
         obj: &mut Object<'static>,
-        funcs: &[(String, FuncKey, Box<dyn Any + Send + Sync>)],
+        funcs: &mut [(String, FuncKey, Box<dyn Any + Send + Sync>)],
         resolve_reloc: &dyn Fn(usize, FuncKey) -> usize,
     ) -> Result<Vec<(Option<SymbolId>, FunctionLoc)>>;
 

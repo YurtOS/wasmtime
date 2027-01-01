@@ -407,19 +407,19 @@ pub struct MachBuffer<I: VCodeInst> {
 )]
 pub struct MachBufferInner {
     /// The buffer contents, as raw bytes.
-    pub(crate) data: SmallVec<[u8; 1024]>,
+    pub(crate) data: SmallVec<[u8; 16]>,
     /// Any trap records referring to this code.
-    pub(crate) traps: SmallVec<[MachTrap; 16]>,
+    pub(crate) traps: SmallVec<[MachTrap; 1]>,
     /// Any relocations referring to this code. Note that only *external*
     /// relocations are tracked here; references to labels within the buffer are
     /// resolved before emission.
-    pub(crate) relocs: SmallVec<[MachReloc; 16]>,
+    pub(crate) relocs: SmallVec<[MachReloc; 1]>,
     /// Any exception-handler records referred to at call sites.
-    pub(crate) exception_handlers: SmallVec<[MachExceptionHandler; 16]>,
+    pub(crate) exception_handlers: SmallVec<[MachExceptionHandler; 1]>,
     /// Any call site records referring to this code.
-    pub(crate) call_sites: SmallVec<[MachCallSite; 16]>,
+    pub(crate) call_sites: SmallVec<[MachCallSite; 1]>,
     /// Any patchable call site locations.
-    pub(crate) patchable_call_sites: SmallVec<[MachPatchableCallSite; 16]>,
+    pub(crate) patchable_call_sites: SmallVec<[MachPatchableCallSite; 1]>,
     /// Any debug tags referring to this code.
     pub(crate) debug_tags: Vec<MachDebugTags>,
     /// The answers to `suspend_state`, in code order.
@@ -430,15 +430,15 @@ pub struct MachBufferInner {
     ///
     /// Each entry is an `(offset, span, stack_map)` triple. Entries are sorted
     /// by code offset, and each stack map covers `span` bytes on the stack.
-    pub(crate) user_stack_maps: SmallVec<[(CodeOffset, u32, ir::UserStackMap); 8]>,
+    pub(crate) user_stack_maps: SmallVec<[(CodeOffset, u32, ir::UserStackMap); 1]>,
     /// Any unwind info at a given location.
-    pub(crate) unwind_info: SmallVec<[(CodeOffset, UnwindInst); 8]>,
+    pub(crate) unwind_info: SmallVec<[(CodeOffset, UnwindInst); 1]>,
     /// Stack frame layout metadata. If provided for a MachBuffer
     /// containing a function body, this allows interpretation of
     /// runtime state given a view of an active stack frame.
     pub(crate) frame_layout: Option<MachBufferFrameLayout>,
     /// Any source location mappings referring to this code.
-    pub(crate) srclocs: SmallVec<[MachSrcLoc; 64]>,
+    pub(crate) srclocs: SmallVec<[MachSrcLoc; 1]>,
     /// The required alignment of this buffer.
     pub min_alignment: u32,
 }
@@ -467,6 +467,22 @@ impl DerefMut for MachBufferFinalized {
 }
 
 impl MachBufferFinalized {
+    /// Drop what only the compiler itself reads, the source locations and the
+    /// unwind information, and the unused capacity of the rest. For a caller
+    /// that has read them and keeps the buffers of many functions.
+    pub fn compact(&mut self) {
+        let inner = &mut *self.inner;
+        inner.srclocs = SmallVec::new();
+        inner.unwind_info = SmallVec::new();
+        inner.data.shrink_to_fit();
+        inner.traps.shrink_to_fit();
+        inner.relocs.shrink_to_fit();
+        inner.exception_handlers.shrink_to_fit();
+        inner.call_sites.shrink_to_fit();
+        inner.patchable_call_sites.shrink_to_fit();
+        inner.user_stack_maps.shrink_to_fit();
+    }
+
     /// Get a finalized machine buffer by applying the function's base source location.
     pub fn apply_base_srcloc(&mut self, base_srcloc: SourceLoc) {
         for loc in &mut self.inner.srclocs {
@@ -2078,7 +2094,7 @@ impl MachBufferFinalized {
     }
 
     /// Take this buffer's user stack map metadata.
-    pub fn take_user_stack_maps(&mut self) -> SmallVec<[(CodeOffset, u32, ir::UserStackMap); 8]> {
+    pub fn take_user_stack_maps(&mut self) -> SmallVec<[(CodeOffset, u32, ir::UserStackMap); 1]> {
         mem::take(&mut self.user_stack_maps)
     }
 

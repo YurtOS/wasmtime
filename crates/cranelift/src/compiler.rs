@@ -769,7 +769,7 @@ impl wasmtime_environ::Compiler for Compiler {
     fn append_code(
         &self,
         obj: &mut Object<'static>,
-        funcs: &[(String, FuncKey, Box<dyn Any + Send + Sync>)],
+        funcs: &mut [(String, FuncKey, Box<dyn Any + Send + Sync>)],
         resolve_reloc: &dyn Fn(usize, FuncKey) -> usize,
     ) -> Result<Vec<(Option<SymbolId>, FunctionLoc)>> {
         log::trace!(
@@ -784,22 +784,18 @@ impl wasmtime_environ::Compiler for Compiler {
         let mut frame_tables = FrameTableBuilder::default();
         let mut yurt_suspend = wasmtime_environ::yurt_suspend::TableBuilder::default();
 
-        let funcs = funcs
-            .iter()
-            .map(|(sym, key, func)| {
-                debug_assert!(!func.is::<Option<Box<CompilerContext>>>());
-                debug_assert!(func.is::<CompiledFunction>());
-                let func = func.downcast_ref::<CompiledFunction>().unwrap();
-                (sym, *key, func)
-            })
-            .collect::<Vec<_>>();
+        fn compiled(func: &Box<dyn Any + Send + Sync>) -> &CompiledFunction {
+            debug_assert!(!func.is::<Option<Box<CompilerContext>>>());
+            debug_assert!(func.is::<CompiledFunction>());
+            func.downcast_ref::<CompiledFunction>().unwrap()
+        }
 
         // The text builder places the constants after the functions so that it
         // can resolve relocations to them. `ModuleTextBuilder::finish` then
         // moves the constants to `.wasmtime.constants`.
         let num_constants: usize = funcs
             .iter()
-            .filter_map(|(_, _, func)| func.constants.as_ref())
+            .filter_map(|(_, _, func)| compiled(func).constants.as_ref())
             .map(|constants| constants.offsets.len())
             .sum();
         let mut builder = ModuleTextBuilder::new(
@@ -814,10 +810,11 @@ impl wasmtime_environ::Compiler for Compiler {
 
         let mut frame_descriptors = HashMap::new();
         if self.tunables.debug_guest {
-            for (_, key, func) in &funcs {
+            for (_, key, func) in funcs.iter() {
                 frame_descriptors.insert(
                     *key,
-                    func.debug_slot_descriptor
+                    compiled(func)
+                        .debug_slot_descriptor
                         .as_ref()
                         .map(|builder| builder.serialize())
                         .unwrap_or_else(|| vec![]),
@@ -829,7 +826,11 @@ impl wasmtime_environ::Compiler for Compiler {
         let mut nop_units = None;
 
         let mut ret = Vec::with_capacity(funcs.len());
-        for (i, (sym, _key, func)) in funcs.iter().enumerate() {
+        for (i, (sym, _key, boxed)) in funcs.iter_mut().enumerate() {
+            let suspend = boxed
+                .downcast_mut::<CompiledFunction>()
+                .and_then(|func| func.yurt_suspend.take());
+            let func = compiled(boxed);
             let (sym_id, range) = builder.append_func(&sym, func, |idx| resolve_reloc(i, idx));
             log::trace!("symbol id {sym_id:?} = {sym:?}");
 
@@ -853,7 +854,7 @@ impl wasmtime_environ::Compiler for Compiler {
                 range.clone(),
                 func.buffer.call_sites(),
             )?;
-            if let Some(function) = &func.yurt_suspend {
+            if let Some(function) = suspend {
                 let range = u32::try_from(range.start)?..u32::try_from(range.end)?;
                 yurt_suspend.push(range, function)?;
             }
@@ -886,6 +887,13 @@ impl wasmtime_environ::Compiler for Compiler {
                 length: u32::try_from(range.end - range.start).unwrap(),
             };
             ret.push((sym_id, info));
+
+            // `append_dwarf` reads the functions again. Without it each is
+            // dropped here, so that a large module's functions and its text
+            // section are never both whole in memory.
+            if !self.tunables.debug_native {
+                *boxed = Box::new(());
+            }
         }
 
         // Sort breakpoints by module, then Wasm PC, now. Note that the
@@ -2101,6 +2109,13 @@ impl FunctionCompiler<'_> {
             }
         }
 
+        compiled_function.buffer.compact();
+        if let Some(constants) = &mut compiled_function.constants {
+            constants.buffer.compact();
+        }
+        if let Some(function) = &mut compiled_function.yurt_suspend {
+            function.compact();
+        }
         self.compiler.contexts.lock().unwrap().push(self.cx);
 
         Ok(compiled_function)

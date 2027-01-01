@@ -578,6 +578,13 @@ impl FunctionBuilder {
         })
     }
 
+    /// Gives back the room that nothing was added to.
+    pub fn compact(&mut self) {
+        self.saved.shrink_to_fit();
+        self.calls.shrink_to_fit();
+        self.values.shrink_to_fit();
+    }
+
     /// Starts the call that returns to this offset in the function. Calls are
     /// added in the order of the code.
     pub fn call(&mut self, return_address: u32) -> Result<()> {
@@ -660,19 +667,19 @@ impl Budget {
 /// The section, for writing.
 #[cfg(feature = "compile")]
 #[derive(Default)]
-pub struct TableBuilder<'a> {
+pub struct TableBuilder {
     functions: [Vec<u32>; 5],
     saved: [Vec<u32>; 2],
     calls: [Vec<u32>; 2],
     /// The values of each function, and how many bytes they are.
-    values: Vec<&'a [u8]>,
+    values: Vec<Box<[u8]>>,
     values_len: usize,
 }
 
 #[cfg(feature = "compile")]
-impl<'a> TableBuilder<'a> {
+impl TableBuilder {
     /// Adds a function at `range` of the text section, after those before it.
-    pub fn push(&mut self, range: Range<u32>, function: &'a FunctionBuilder) -> Result<()> {
+    pub fn push(&mut self, range: Range<u32>, function: FunctionBuilder) -> Result<()> {
         assert_eq!(range.end - range.start, function.len);
         assert!(
             self.functions[1]
@@ -681,8 +688,8 @@ impl<'a> TableBuilder<'a> {
         );
 
         let base = self.values_len;
-        self.values.push(&function.values);
         self.values_len += function.values.len();
+        self.values.push(function.values.into_boxed_slice());
         ensure!(
             u32::try_from(self.values_len).is_ok(),
             "the values that suspended calls save take more than 4 GiB"
@@ -820,8 +827,8 @@ mod tests {
     fn section(target: Architecture) -> Vec<u8> {
         let functions = functions(target);
         let mut table = TableBuilder::default();
-        for (range, function, _) in &functions {
-            table.push(range.clone(), function).unwrap();
+        for (range, function, _) in functions {
+            table.push(range, function).unwrap();
         }
         let mut section = Vec::new();
         table.serialize(|bytes| section.extend_from_slice(bytes));
@@ -895,7 +902,7 @@ mod tests {
             // The section says that the frame is smaller.
             function.limits.frame_size = 16;
             let mut table = TableBuilder::default();
-            table.push(0..16, &function).unwrap();
+            table.push(0..16, function).unwrap();
             let mut section = Vec::new();
             table.serialize(|bytes| section.extend_from_slice(bytes));
             read(&section)

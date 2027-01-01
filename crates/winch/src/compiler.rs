@@ -159,6 +159,7 @@ impl wasmtime_environ::Compiler for Compiler {
         if self.isa.flags().unwind_info() {
             self.emit_unwind_info(&mut func)?;
         }
+        func.buffer.compact();
 
         Ok(CompiledFunctionBody {
             code: box_dyn_any_compiled_function(func),
@@ -180,7 +181,7 @@ impl wasmtime_environ::Compiler for Compiler {
     fn append_code(
         &self,
         obj: &mut Object<'static>,
-        funcs: &[(String, FuncKey, Box<dyn Any + Send + Sync>)],
+        funcs: &mut [(String, FuncKey, Box<dyn Any + Send + Sync>)],
         resolve_reloc: &dyn Fn(usize, wasmtime_environ::FuncKey) -> usize,
     ) -> Result<Vec<(Option<SymbolId>, FunctionLoc)>> {
         self.trampolines.append_code(obj, funcs, resolve_reloc)
@@ -290,7 +291,7 @@ impl wasmtime_environ::Compiler for NoInlineCompiler {
     fn append_code(
         &self,
         obj: &mut Object<'static>,
-        funcs: &[(String, FuncKey, Box<dyn Any + Send + Sync>)],
+        funcs: &mut [(String, FuncKey, Box<dyn Any + Send + Sync>)],
         resolve_reloc: &dyn Fn(usize, FuncKey) -> usize,
     ) -> Result<Vec<(Option<SymbolId>, FunctionLoc)>> {
         self.0.append_code(obj, funcs, resolve_reloc)
